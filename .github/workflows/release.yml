@@ -99,7 +99,7 @@ jobs:
       - name: Checkout patch repository
         uses: actions/checkout@v4
 
-      - name: Prepare D: workspace and Defender exclusions
+      - name: "Prepare D: workspace and Defender exclusions"
         shell: pwsh
         run: |
           Write-Host "=== Disk space ==="
@@ -186,32 +186,38 @@ jobs:
 
       - name: Configure and build LibreOffice Windows MSI
         timeout-minutes: 330
-        shell: cmd
+        shell: pwsh
         env:
           CCACHE_DIR: D:\ccache
           CCACHE_MAXSIZE: 4G
         run: |
-          (
-            echo --host=x86_64-pc-cygwin
-            echo --with-visual-studio=2022
-            echo --enable-release-build
-            echo --with-vendor=schweini ^(SmoothCursor^)
-            echo --with-extra-buildid=SmoothCursor-${{ needs.check.outputs.patch_ver }}
-            echo --with-package-format=msi
-            echo --enable-python=fully-internal
-            echo --without-lxml
-            echo --without-java
-            echo --without-junit
-            echo --without-help
-            echo --without-myspell-dicts
-            echo --disable-odk
-            echo --disable-online-update
-            echo --without-doxygen
-            echo --disable-symbols
-            echo --with-external-tar=/cygdrive/d/lo-tarballs
-          ) > D:\lo\core\autogen.input
+          $ErrorActionPreference = 'Stop'
+          $patchVer = '${{ needs.check.outputs.patch_ver }}'
+          $autogenInput = @"
+          --host=x86_64-pc-cygwin
+          --with-visual-studio=2022
+          --enable-release-build
+          --with-vendor=schweini (SmoothCursor)
+          --with-extra-buildid=SmoothCursor-$patchVer
+          --with-package-format=msi
+          --enable-python=fully-internal
+          --without-lxml
+          --without-java
+          --without-junit
+          --without-help
+          --without-myspell-dicts
+          --disable-odk
+          --disable-online-update
+          --without-doxygen
+          --disable-symbols
+          --with-external-tar=/cygdrive/d/lo-tarballs
+          "@
+          Set-Content -Path D:\lo\core\autogen.input -Value $autogenInput -Encoding ascii
 
-          C:\cygwin\bin\bash.exe --login -c "set -euo pipefail; export PATH='/cygdrive/c/lo-bin:/cygdrive/c/ProgramData/chocolatey/bin:'\"\$PATH\"; export MAKE='/cygdrive/c/lo-bin/make.exe'; cd /cygdrive/d/lo/core; ./autogen.sh; /cygdrive/c/lo-bin/make.exe build"
+          & C:\cygwin\bin\bash.exe --login -c 'set -euo pipefail; export PATH="/cygdrive/c/lo-bin:/cygdrive/c/ProgramData/chocolatey/bin:$PATH"; export MAKE="/cygdrive/c/lo-bin/make.exe"; cd /cygdrive/d/lo/core; ./autogen.sh; /cygdrive/c/lo-bin/make.exe build'
+          if ($LASTEXITCODE -ne 0) {
+            throw "LibreOffice build failed with exit code $LASTEXITCODE"
+          }
 
       - name: Save external tarballs cache
         if: always() && steps.restore-tarballs.outputs.cache-hit != 'true'
