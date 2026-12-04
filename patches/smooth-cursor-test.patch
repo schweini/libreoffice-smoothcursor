@@ -1,0 +1,96 @@
+diff --git a/sc/qa/unit/uicalc/uicalc2.cxx b/sc/qa/unit/uicalc/uicalc2.cxx
+index 64c1840a6..d3267418a 100644
+--- a/sc/qa/unit/uicalc/uicalc2.cxx
++++ b/sc/qa/unit/uicalc/uicalc2.cxx
+@@ -53,9 +53,11 @@
+ #include <rangeutl.hxx>
+ #include <scitems.hxx>
+ #include <scmod.hxx>
++#include <smoothcursor.hxx>
+ #include <tabvwsh.hxx>
+ #include <undomanager.hxx>
+ #include <viewdata.hxx>
++#include <viewopti.hxx>
+ #include <queryparam.hxx>
+ #include <svl/sharedstringpool.hxx>
+ 
+@@ -2865,6 +2867,79 @@ CPPUNIT_TEST_FIXTURE(ScUiCalcTest2, testTdf37259_DefinePrintRangeAcrossFilteredR
+     CPPUNIT_ASSERT_EQUAL(ScRange(0, 0, 0, 3, 5, 0), *pDoc->GetPrintRange(0, 0));
+ }
+ 
++CPPUNIT_TEST_FIXTURE(ScUiCalcTest2, testSmoothCursorAnim)
++{
++    createScDoc();
++
++    // 1. Default view option and view data should have SmoothCursor enabled
++    ScViewOptions aDefaultOpts;
++    CPPUNIT_ASSERT(aDefaultOpts.GetOption(sc::ViewOption::SMOOTHCURSOR));
++    CPPUNIT_ASSERT(getViewShell()->GetViewData().IsSmoothCursor());
++
++    // 2. Ease-out cubic boundary checks
++    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, ScSmoothRectAnim::EaseOutCubic(0.0), 1e-9);
++    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.875, ScSmoothRectAnim::EaseOutCubic(0.5), 1e-9);
++    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, ScSmoothRectAnim::EaseOutCubic(1.0), 1e-9);
++
++    // 3. Smooth interpolation, mid-flight retargeting, and completion snap
++    ScSmoothRectAnim aAnim;
++    const Size aViewport(1200, 800);
++    const auto t0 = std::chrono::steady_clock::time_point{};
++
++    const tools::Rectangle aStartRect(100, 100, 180, 120);
++    CPPUNIT_ASSERT(!aAnim.StartOrRetarget(aStartRect, t0, aViewport, 100.0));
++    CPPUNIT_ASSERT(!aAnim.mbAnimating);
++    CPPUNIT_ASSERT_EQUAL(aStartRect, aAnim.CurrentRect());
++
++    const tools::Rectangle aTarget1(200, 100, 280, 120);
++    CPPUNIT_ASSERT(aAnim.StartOrRetarget(aTarget1, t0, aViewport, 100.0));
++    CPPUNIT_ASSERT(aAnim.mbAnimating);
++
++    const auto tMid = t0 + std::chrono::milliseconds(50);
++    const tools::Rectangle aMidRect = aAnim.Step(tMid);
++    // At t=0.5, EaseOutCubic=0.875 -> 100 + 100*0.875 = 188
++    CPPUNIT_ASSERT_EQUAL(tools::Long(188), aMidRect.Left());
++    CPPUNIT_ASSERT_EQUAL(tools::Long(268), aMidRect.Right());
++    CPPUNIT_ASSERT(aAnim.mbAnimating);
++
++    // Mid-flight retargeting continues from the current interpolated position (188)
++    const tools::Rectangle aTarget2(300, 140, 420, 170);
++    CPPUNIT_ASSERT(aAnim.StartOrRetarget(aTarget2, tMid, aViewport, 100.0));
++    CPPUNIT_ASSERT_EQUAL(tools::Long(188), aAnim.CurrentRect().Left());
++
++    const tools::Rectangle aEndRect = aAnim.Step(tMid + std::chrono::milliseconds(100));
++    CPPUNIT_ASSERT(!aAnim.mbAnimating);
++    CPPUNIT_ASSERT_EQUAL(aTarget2, aEndRect);
++
++    // 4. Scroll shift preserves relative motion
++    aAnim.ShiftBy(-40, 25);
++    CPPUNIT_ASSERT_EQUAL(tools::Rectangle(260, 165, 380, 195), aAnim.CurrentRect());
++
++    // 5. Huge jump beyond viewport snaps immediately
++    const tools::Rectangle aFarRect(260, 5000, 380, 5030);
++    CPPUNIT_ASSERT(!aAnim.StartOrRetarget(aFarRect, t0, aViewport, 100.0));
++    CPPUNIT_ASSERT(!aAnim.mbAnimating);
++    CPPUNIT_ASSERT_EQUAL(aFarRect, aAnim.CurrentRect());
++
++    // 6. Distance-adaptive duration scales smoothly within [MIN_DURATION_MS, MAX_DURATION_MS]
++    const tools::Rectangle aShortFrom(0, 0, 80, 20);
++    const tools::Rectangle aShortTo(64, 0, 144, 20);
++    const tools::Rectangle aLongTo(1040, 780, 1120, 800);
++    const double fShortMs = ScSmoothRectAnim::ComputeDurationMs(aShortFrom, aShortTo);
++    const double fLongMs = ScSmoothRectAnim::ComputeDurationMs(aShortFrom, aLongTo);
++    CPPUNIT_ASSERT(fShortMs >= ScSmoothRectAnim::MIN_DURATION_MS && fShortMs <= 135.0);
++    CPPUNIT_ASSERT(fLongMs >= 180.0 && fLongMs <= ScSmoothRectAnim::MAX_DURATION_MS);
++    CPPUNIT_ASSERT(fLongMs > fShortMs);
++
++    aAnim.SnapTo(aShortFrom);
++    CPPUNIT_ASSERT(aAnim.StartOrRetarget(aLongTo, t0, Size(2000, 1500)));
++    CPPUNIT_ASSERT(aAnim.mfDurationMs >= ScSmoothRectAnim::MIN_DURATION_MS
++                   && aAnim.mfDurationMs <= ScSmoothRectAnim::MAX_DURATION_MS);
++    const auto tDone = t0 + std::chrono::milliseconds(static_cast<long long>(std::ceil(aAnim.mfDurationMs)));
++    CPPUNIT_ASSERT_EQUAL(aLongTo, aAnim.Step(tDone));
++    CPPUNIT_ASSERT(!aAnim.mbAnimating);
++}
++
+ CPPUNIT_PLUGIN_IMPLEMENT();
+ 
+ /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

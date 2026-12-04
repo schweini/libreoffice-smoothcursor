@@ -1,0 +1,290 @@
+name: Monthly Smooth Cursor Build & Release
+
+on:
+  schedule:
+    # Run once a month on the 1st at 06:00 UTC
+    - cron: '0 6 1 * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream LibreOffice tag (leave blank for latest stable libreoffice-X.Y.Z.W)'
+        required: false
+        default: ''
+        type: string
+      force_build:
+        description: 'Rebuild even if a release for this version already exists'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  check:
+    name: Check latest upstream LibreOffice tag
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      upstream_ver: ${{ steps.resolve.outputs.upstream_ver }}
+      patch_ver: ${{ steps.resolve.outputs.patch_ver }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve upstream LibreOffice tag and release status
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: |
+          set -euo pipefail
+          PATCH_VER="$(tr -d '[:space:]' < PATCH_VERSION)"
+          if [ -n "$INPUT_TAG" ]; then
+            UPSTREAM_TAG="$INPUT_TAG"
+          else
+            UPSTREAM_TAG=$(
+              git ls-remote --tags https://github.com/LibreOffice/core.git "refs/tags/libreoffice-*" \
+                | awk '{print $2}' \
+                | sed 's|^refs/tags/||' \
+                | grep -E '^libreoffice-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' \
+                | sort -V \
+                | tail -n 1
+            )
+          fi
+
+          if [ -z "$UPSTREAM_TAG" ]; then
+            echo "Failed to resolve an upstream LibreOffice tag." >&2
+            exit 1
+          fi
+
+          UPSTREAM_VER="${UPSTREAM_TAG#libreoffice-}"
+          RELEASE_TAG="v${UPSTREAM_VER}-smoothcursor.${PATCH_VER}"
+
+          SHOULD_BUILD="false"
+          if [ "$FORCE_BUILD" = "true" ]; then
+            SHOULD_BUILD="true"
+          elif ! gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            SHOULD_BUILD="true"
+          fi
+
+          echo "Upstream tag : $UPSTREAM_TAG"
+          echo "Release tag  : $RELEASE_TAG"
+          echo "Should build : $SHOULD_BUILD"
+
+          {
+            echo "upstream_tag=$UPSTREAM_TAG"
+            echo "upstream_ver=$UPSTREAM_VER"
+            echo "patch_ver=$PATCH_VER"
+            echo "release_tag=$RELEASE_TAG"
+            echo "should_build=$SHOULD_BUILD"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows x64 (.msi)
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout patch repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space and configure Defender exclusions
+        shell: pwsh
+        run: |
+          Write-Host "=== Disk space before cleanup ==="
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}}
+
+          $pathsToRemove = @(
+            'C:\Android',
+            'C:\SeleniumWebDrivers',
+            'C:\hostedtoolcache\windows\CodeQL',
+            'C:\ghcup',
+            'C:\mingw64',
+            'C:\msys64',
+            'C:\rtools*',
+            'C:\Strawberry',
+            'C:\ProgramData\chocolatey\lib',
+            'C:\ProgramData\Package Cache'
+          )
+          foreach ($p in $pathsToRemove) {
+            Get-Item $p -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host "Removing $($_.FullName)..."
+              Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          New-Item -ItemType Directory -Force -Path C:\lo, C:\lo-bin, C:\lo-tarballs, C:\ccache, C:\lo-out | Out-Null
+          try {
+            Add-MpPreference -ExclusionPath 'C:\lo', 'C:\lo-bin', 'C:\lo-tarballs', 'C:\ccache'
+          } catch {
+            Write-Warning "Could not add Defender exclusions: $_"
+          }
+
+          # Ensure 8.3 short names exist on C: for Windows Kits / Visual Studio paths
+          cmd /c 'dir /x "C:\Program Files (x86)"' | Select-String 'Windows Kits|Microsoft Visual Studio'
+
+          Write-Host "=== Disk space after cleanup ==="
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}}
+
+      - name: Install Cygwin and LibreOffice build prerequisites
+        uses: cygwin/cygwin-install-action@v4
+        with:
+          packages: >-
+            autoconf,automake,bison,cabextract,curl,diffutils,flex,gawk,gettext,gnupg,gperf,grep,m4,nasm,patch,perl,perl-Archive-Zip,perl-Font-TTF,pkg-config,python3,unzip,wget,zip
+
+      - name: Install Win32 GNU make and ccache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -fsSL https://dev-www.libreoffice.org/bin/cygwin/make-4.2.1-msvc.exe -o C:\lo-bin\make.exe
+          choco install ccache --no-progress -y
+          $env:Path = "C:\ProgramData\chocolatey\bin;$env:Path"
+          ccache --version
+
+      - name: Restore external tarballs cache
+        uses: actions/cache@v4
+        with:
+          path: C:\lo-tarballs
+          key: lo-tarballs-${{ needs.check.outputs.upstream_tag }}
+          restore-keys: |
+            lo-tarballs-
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: C:\ccache
+          key: lo-ccache-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
+          restore-keys: |
+            lo-ccache-${{ needs.check.outputs.upstream_tag }}-
+            lo-ccache-
+
+      - name: Verify Cygwin Perl modules (Font::TTF::Font, Archive::Zip)
+        shell: cmd
+        run: |
+          C:\cygwin64\bin\bash.exe --login -c "perl -MFont::TTF::Font -MArchive::Zip -MDigest::MD5 -e 'print \"Perl modules OK\n\"'"
+
+      - name: Clone upstream LibreOffice source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ needs.check.outputs.upstream_tag }}'
+          Write-Host "Cloning LibreOffice tag $tag..."
+          git clone --depth 1 --branch $tag --config core.autocrlf=false https://github.com/LibreOffice/core.git C:\lo\core
+
+      - name: Apply smooth cursor patch
+        id: patch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $patchFile = Join-Path $env:GITHUB_WORKSPACE 'patches\smooth-cursor.patch'
+          git -C C:\lo\core apply --check --whitespace=nowarn $patchFile
+          if ($LASTEXITCODE -ne 0) {
+            $tag = '${{ needs.check.outputs.upstream_tag }}'
+            $title = "Smooth Cursor patch needs rebase for $tag"
+            $body = @"
+          Automated monthly build for ``$tag`` failed because ``patches/smooth-cursor.patch`` no longer applies cleanly.
+
+          - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          "@
+            gh issue create --repo '${{ github.repository }}' --title $title --body $body || $true
+            throw "Patch failed to apply cleanly to $tag"
+          }
+          git -C C:\lo\core apply --whitespace=nowarn $patchFile
+          git -C C:\lo\core status --short
+
+      - name: Configure and build LibreOffice Windows MSI
+        shell: cmd
+        env:
+          CCACHE_DIR: C:\ccache
+          CCACHE_MAXSIZE: 4G
+        run: |
+          (
+            echo --host=x86_64-pc-cygwin
+            echo --with-visual-studio=2022
+            echo --enable-release-build
+            echo --with-vendor=schweini ^(SmoothCursor^)
+            echo --with-extra-buildid=SmoothCursor-${{ needs.check.outputs.patch_ver }}
+            echo --with-package-format=msi
+            echo --enable-python=fully-internal
+            echo --without-lxml
+            echo --without-java
+            echo --without-junit
+            echo --without-help
+            echo --without-myspell-dicts
+            echo --disable-odk
+            echo --disable-online-update
+            echo --without-doxygen
+            echo --disable-symbols
+            echo --with-external-tar=/cygdrive/c/lo-tarballs
+          ) > C:\lo\core\autogen.input
+
+          C:\cygwin64\bin\bash.exe --login -c "set -euo pipefail; export PATH='/cygdrive/c/lo-bin:/cygdrive/c/ProgramData/chocolatey/bin:'\"\$PATH\"; export MAKE='/cygdrive/c/lo-bin/make.exe'; cd /cygdrive/c/lo/core; ./autogen.sh; /cygdrive/c/lo-bin/make.exe build"
+
+      - name: Collect MSI artifact and generate SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ needs.check.outputs.upstream_ver }}'
+          $patchVer = '${{ needs.check.outputs.patch_ver }}'
+          $msi = Get-ChildItem -Path C:\lo\core\workdir\installation -Filter *.msi -Recurse |
+            Sort-Object Length -Descending |
+            Select-Object -First 1
+
+          if (-not $msi) {
+            throw "No .msi installer found under C:\lo\core\workdir\installation"
+          }
+
+          $outName = "LibreOffice-$ver-SmoothCursor.$patchVer-Win_x86-64.msi"
+          $outPath = Join-Path C:\lo-out $outName
+          Copy-Item -Path $msi.FullName -Destination $outPath -Force
+
+          Push-Location C:\lo-out
+          $hash = (Get-FileHash -Path $outName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $outName" | Set-Content -Path SHA256SUMS.txt -Encoding ascii
+          Get-ChildItem C:\lo-out
+          Pop-Location
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseTag = '${{ needs.check.outputs.release_tag }}'
+          $ver = '${{ needs.check.outputs.upstream_ver }}'
+          $patchVer = '${{ needs.check.outputs.patch_ver }}'
+          $upstreamTag = '${{ needs.check.outputs.upstream_tag }}'
+          $msiPath = (Get-ChildItem -Path C:\lo-out -Filter *.msi | Select-Object -First 1).FullName
+          $sumPath = 'C:\lo-out\SHA256SUMS.txt'
+
+          $notes = @"
+          **100% upstream LibreOffice (\`$upstreamTag\`)** with the small (~625 net LOC) vibecoded **Smooth Cursor** patch for Calc by **Gemini Neon**.
+
+          ### What's Included
+          - Excel-style smooth animation for the Calc active cell border, AutoFill handle, and \`\`Shift+Arrow\`\` selection box
+          - **Smooth cursor** checkbox in **Tools → Options → LibreOffice Calc → View → Window** (enabled by default)
+          - Vendor / Build ID marked with \`\`SmoothCursor-$patchVer\`\` in **Help → About LibreOffice**
+
+          > **Note:** Community builds are unsigned, so Windows SmartScreen may ask you to confirm **More info → Run anyway**. You can audit the full source diff in [patches/smooth-cursor.patch](${{ github.server_url }}/${{ github.repository }}/blob/main/patches/smooth-cursor.patch).
+          "@
+
+          if (gh release view $releaseTag --repo '${{ github.repository }}' 2>$null) {
+            gh release upload $releaseTag $msiPath $sumPath --repo '${{ github.repository }}' --clobber
+          } else {
+            gh release create $releaseTag $msiPath $sumPath `
+              --repo '${{ github.repository }}' `
+              --title "LibreOffice $ver + Smooth Cursor (v$patchVer)" `
+              --notes $notes
+          }

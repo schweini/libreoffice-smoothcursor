@@ -1,0 +1,1293 @@
+diff --git a/officecfg/registry/schema/org/openoffice/Office/Calc.xcs b/officecfg/registry/schema/org/openoffice/Office/Calc.xcs
+index 304dac11f..0c10ee3bc 100644
+--- a/officecfg/registry/schema/org/openoffice/Office/Calc.xcs
++++ b/officecfg/registry/schema/org/openoffice/Office/Calc.xcs
+@@ -385,6 +385,14 @@
+           </info>
+           <value>false</value>
+         </prop>
++        <prop oor:name="SmoothCursor" oor:type="xs:boolean" oor:nillable="false">
++          <!-- UIHints: Tools - Options -Spreadsheets - View - [Section] Window -->
++          <info>
++            <desc>Specifies whether the cell cursor, AutoFill handle, and selection box animate smoothly when moving or resizing.</desc>
++            <label>Smooth cursor</label>
++          </info>
++          <value>true</value>
++        </prop>
+       </group>
+       <group oor:name="Other">
+         <info>
+diff --git a/sc/inc/viewopti.hxx b/sc/inc/viewopti.hxx
+index 36796eb9f..4b3796ead 100644
+--- a/sc/inc/viewopti.hxx
++++ b/sc/inc/viewopti.hxx
+@@ -52,6 +52,7 @@ enum class ViewOption : sal_Int32
+     // tdf#96854 - move/copy sheet dialog: last used option for action (true: copy, false: move)
+     COPY_SHEET,
+     THEMEDCURSOR,
++    SMOOTHCURSOR,
+ };
+ 
+ enum class ViewObjectType : sal_Int32
+@@ -63,7 +64,7 @@ enum class ViewObjectType : sal_Int32
+ 
+ } // end sc
+ 
+-constexpr sal_uInt16 MAX_OPT = sal_uInt16(sc::ViewOption::THEMEDCURSOR) + 1;
++constexpr sal_uInt16 MAX_OPT = sal_uInt16(sc::ViewOption::SMOOTHCURSOR) + 1;
+ constexpr sal_uInt16 MAX_TYPE = sal_uInt16(sc::ViewObjectType::DRAW) + 1;
+ 
+ // SvxGrid options with standard operators
+diff --git a/sc/source/core/tool/viewopti.cxx b/sc/source/core/tool/viewopti.cxx
+index fe048cdd5..2892de771 100644
+--- a/sc/source/core/tool/viewopti.cxx
++++ b/sc/source/core/tool/viewopti.cxx
+@@ -114,6 +114,7 @@ void ScViewOptions::SetDefaults()
+     aOptArr[sal_Int32(sc::ViewOption::SUMMARY)] = true;
+     aOptArr[sal_Int32(sc::ViewOption::COPY_SHEET)] = false;
+     aOptArr[sal_Int32(sc::ViewOption::THEMEDCURSOR)] = false;
++    aOptArr[sal_Int32(sc::ViewOption::SMOOTHCURSOR)] = true;
+ 
+     aModeArr[sal_Int32(sc::ViewObjectType::OLE)]  = VOBJ_MODE_SHOW;
+     aModeArr[sal_Int32(sc::ViewObjectType::CHART)] = VOBJ_MODE_SHOW;
+@@ -206,6 +207,7 @@ constexpr OUStringLiteral CFGPATH_LAYOUT = u"Office.Calc/Layout";
+ #define SCLAYOUTOPT_GRID_ONCOLOR    9
+ #define SCLAYOUTOPT_SUMMARY         10
+ #define SCLAYOUTOPT_THEMEDCURSOR    11
++#define SCLAYOUTOPT_SMOOTHCURSOR    12
+ 
+ constexpr OUStringLiteral CFGPATH_DISPLAY = u"Office.Calc/Content/Display";
+ 
+@@ -243,7 +245,8 @@ Sequence<OUString> ScViewCfg::GetLayoutPropertyNames()
+             u"Window/OutlineSymbol"_ustr,     // SCLAYOUTOPT_OUTLINE
+             u"Line/GridOnColoredCells"_ustr,  // SCLAYOUTOPT_GRID_ONCOLOR;
+             u"Window/SearchSummary"_ustr,     // SCLAYOUTOPT_SUMMARY
+-            u"Window/ThemedCursor"_ustr};     // SCLAYOUTOPT_THEMEDCURSOR
++            u"Window/ThemedCursor"_ustr,      // SCLAYOUTOPT_THEMEDCURSOR
++            u"Window/SmoothCursor"_ustr};     // SCLAYOUTOPT_SMOOTHCURSOR
+ }
+ 
+ Sequence<OUString> ScViewCfg::GetDisplayPropertyNames()
+@@ -334,6 +337,9 @@ ScViewCfg::ScViewCfg() :
+                     case SCLAYOUTOPT_THEMEDCURSOR:
+                         SetOption( sc::ViewOption::THEMEDCURSOR, ScUnoHelpFunctions::GetBoolFromAny( pValues[nProp] ) );
+                         break;
++                    case SCLAYOUTOPT_SMOOTHCURSOR:
++                        SetOption( sc::ViewOption::SMOOTHCURSOR, ScUnoHelpFunctions::GetBoolFromAny( pValues[nProp] ) );
++                        break;
+                 }
+             }
+         }
+@@ -397,6 +403,9 @@ IMPL_LINK_NOARG(ScViewCfg, LayoutCommitHdl, ScLinkConfigItem&, void)
+             case SCLAYOUTOPT_THEMEDCURSOR:
+                 pValues[nProp] <<= GetOption( sc::ViewOption::THEMEDCURSOR );
+                 break;
++            case SCLAYOUTOPT_SMOOTHCURSOR:
++                pValues[nProp] <<= GetOption( sc::ViewOption::SMOOTHCURSOR );
++                break;
+         }
+     }
+     aLayoutItem.PutProperties(aNames, aValues);
+diff --git a/sc/source/ui/inc/gridwin.hxx b/sc/source/ui/inc/gridwin.hxx
+index 371973ec5..b629b00e6 100644
+--- a/sc/source/ui/inc/gridwin.hxx
++++ b/sc/source/ui/inc/gridwin.hxx
+@@ -25,6 +25,7 @@
+ #include "viewdata.hxx"
+ #include "cbutton.hxx"
+ #include "checklistmenu.hxx"
++#include "smoothcursor.hxx"
+ #include <com/sun/star/sheet/DataPilotFieldOrientation.hpp>
+ #include <o3tl/deleter.hxx>
+ #include <vcl/window.hxx>
+@@ -222,6 +223,20 @@ class SAL_DLLPUBLIC_RTTI ScGridWindow : public vcl::DocWindow, public DropTarget
+     RfCorner                aRFSelectedCorned;
+ 
+     Timer                   maShowPageBreaksTimer;
++    AutoTimer               maSmoothCursorTimer;
++    ScSmoothRectAnim        maCursorAnim;
++    ScSmoothRectAnim        maAutoFillAnim;
++    ScSmoothRectAnim        maSelectionAnim;
++    SCTAB                   mnLastAnimTab = -1;
++    double                  mfLastAnimZoomX = 0.0;
++    double                  mfLastAnimZoomY = 0.0;
++    SCCOL                   mnLastAnimPosX = -1;
++    SCROW                   mnLastAnimPosY = -1;
++    SCCOL                   mnLastCursorCol = -1;
++    SCROW                   mnLastCursorRow = -1;
++    ScAddress               maLastAutoFillPos = ScAddress(ScAddress::INITIALIZE_INVALID);
++    ScRange                 maLastSelectionRange = ScRange(ScAddress::INITIALIZE_INVALID);
++    bool                    mbHasLastSelectionRange = false;
+ 
+     bool                    bEEMouse:1;               // Edit Engine has mouse
+     bool                    bDPMouse:1;               // DataPilot D&D (new Pivot table)
+@@ -333,6 +348,16 @@ class SAL_DLLPUBLIC_RTTI ScGridWindow : public vcl::DocWindow, public DropTarget
+ 
+     void            SetupInitialPageBreaks(const ScDocument& rDoc, SCTAB nTab);
+     DECL_DLLPRIVATE_LINK(InitiatePageBreaksTimer, Timer*, void);
++    DECL_DLLPRIVATE_LINK(SmoothCursorTimerHdl, Timer*, void);
++
++    bool            IsSmoothCursorEnabled() const;
++    void            CheckSmoothAnimContext();
++    void            CancelSmoothCursorAnimations();
++    void            StartSmoothCursorTimerIfNeeded();
++    void            ApplyCursorOverlayRect(const tools::Rectangle& rCellRect);
++    tools::Rectangle ComputeFillMarkerRect(SCCOL nX, SCROW nY) const;
++    void            ApplyAutoFillOverlayRect(const tools::Rectangle& rFillRect);
++    void            ApplySelectionOverlayRect(const tools::Rectangle& rSelRect);
+ 
+     void            UpdateFormulaRange(SCCOL nX1, SCROW nY1, SCCOL nX2, SCROW nY2);
+ 
+diff --git a/sc/source/ui/inc/smoothcursor.hxx b/sc/source/ui/inc/smoothcursor.hxx
+new file mode 100644
+index 000000000..93a3953b7
+--- /dev/null
++++ b/sc/source/ui/inc/smoothcursor.hxx
+@@ -0,0 +1,223 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++#pragma once
++
++#include <tools/gen.hxx>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++
++/**
++ * Interpolates a rectangular screen-space overlay (cell cursor, AutoFill handle,
++ * or selection box) smoothly between cell positions using a cubic ease-out curve.
++ */
++struct ScSmoothRectAnim
++{
++    static constexpr double DEFAULT_DURATION_MS = 100.0;
++    static constexpr double MIN_DURATION_MS = 115.0;
++    static constexpr double MAX_DURATION_MS = 190.0;
++
++    bool mbHasLast = false;
++    bool mbAnimating = false;
++
++    double mfStartLeft = 0.0;
++    double mfStartTop = 0.0;
++    double mfStartRight = 0.0;
++    double mfStartBottom = 0.0;
++
++    double mfCurrLeft = 0.0;
++    double mfCurrTop = 0.0;
++    double mfCurrRight = 0.0;
++    double mfCurrBottom = 0.0;
++
++    double mfTargetLeft = 0.0;
++    double mfTargetTop = 0.0;
++    double mfTargetRight = 0.0;
++    double mfTargetBottom = 0.0;
++
++    std::chrono::steady_clock::time_point maStartTime{};
++    double mfDurationMs = DEFAULT_DURATION_MS;
++
++    static double ComputeDurationMs(const tools::Rectangle& rFrom, const tools::Rectangle& rTo)
++    {
++        const double fDistTL = std::hypot(
++            static_cast<double>(rTo.Left() - rFrom.Left()),
++            static_cast<double>(rTo.Top() - rFrom.Top()));
++        const double fDistBR = std::hypot(
++            static_cast<double>(rTo.Right() - rFrom.Right()),
++            static_cast<double>(rTo.Bottom() - rFrom.Bottom()));
++        const double fDist = std::max(fDistTL, fDistBR);
++        return std::clamp(110.0 + std::sqrt(fDist) * 2.2, MIN_DURATION_MS, MAX_DURATION_MS);
++    }
++
++    static double EaseOutCubic(double t)
++    {
++        const double fClamped = std::clamp(t, 0.0, 1.0);
++        const double fInv = 1.0 - fClamped;
++        return 1.0 - fInv * fInv * fInv;
++    }
++
++    void Reset()
++    {
++        mbHasLast = false;
++        mbAnimating = false;
++    }
++
++    void SnapTo(const tools::Rectangle& rRect)
++    {
++        mfStartLeft = mfCurrLeft = mfTargetLeft = static_cast<double>(rRect.Left());
++        mfStartTop = mfCurrTop = mfTargetTop = static_cast<double>(rRect.Top());
++        mfStartRight = mfCurrRight = mfTargetRight = static_cast<double>(rRect.Right());
++        mfStartBottom = mfCurrBottom = mfTargetBottom = static_cast<double>(rRect.Bottom());
++        mbHasLast = true;
++        mbAnimating = false;
++    }
++
++    void ShiftBy(tools::Long nDx, tools::Long nDy)
++    {
++        if (!mbHasLast)
++            return;
++
++        const double fDx = static_cast<double>(nDx);
++        const double fDy = static_cast<double>(nDy);
++
++        mfStartLeft += fDx;
++        mfStartRight += fDx;
++        mfCurrLeft += fDx;
++        mfCurrRight += fDx;
++        mfTargetLeft += fDx;
++        mfTargetRight += fDx;
++
++        mfStartTop += fDy;
++        mfStartBottom += fDy;
++        mfCurrTop += fDy;
++        mfCurrBottom += fDy;
++        mfTargetTop += fDy;
++        mfTargetBottom += fDy;
++    }
++
++    tools::Rectangle CurrentRect() const
++    {
++        return tools::Rectangle(
++            static_cast<tools::Long>(std::lround(mfCurrLeft)),
++            static_cast<tools::Long>(std::lround(mfCurrTop)),
++            static_cast<tools::Long>(std::lround(mfCurrRight)),
++            static_cast<tools::Long>(std::lround(mfCurrBottom)));
++    }
++
++    tools::Rectangle TargetRect() const
++    {
++        return tools::Rectangle(
++            static_cast<tools::Long>(std::lround(mfTargetLeft)),
++            static_cast<tools::Long>(std::lround(mfTargetTop)),
++            static_cast<tools::Long>(std::lround(mfTargetRight)),
++            static_cast<tools::Long>(std::lround(mfTargetBottom)));
++    }
++
++    bool StartOrRetarget(const tools::Rectangle& rTargetRect,
++                         std::chrono::steady_clock::time_point aNow,
++                         const Size& rViewportSize,
++                         double fDurationMs = -1.0)
++    {
++        if (!mbHasLast || fDurationMs == 0.0)
++        {
++            SnapTo(rTargetRect);
++            return false;
++        }
++
++        if (mbAnimating)
++            Step(aNow);
++
++        if (TargetRect() == rTargetRect)
++        {
++            if (mbAnimating)
++                return true;
++            if (CurrentRect() == rTargetRect)
++                return false;
++        }
++
++        if (rViewportSize.Width() > 0 && rViewportSize.Height() > 0)
++        {
++            const tools::Rectangle aCurr = CurrentRect();
++            const tools::Long nExpLeft = -rViewportSize.Width() / 2;
++            const tools::Long nExpTop = -rViewportSize.Height() / 2;
++            const tools::Long nExpRight = (rViewportSize.Width() * 3) / 2;
++            const tools::Long nExpBottom = (rViewportSize.Height() * 3) / 2;
++
++            const bool bCurrInExpanded =
++                !(aCurr.Right() < nExpLeft || aCurr.Left() > nExpRight ||
++                  aCurr.Bottom() < nExpTop || aCurr.Top() > nExpBottom);
++
++            const tools::Long nMaxDelta = std::max({
++                std::abs(rTargetRect.Left() - aCurr.Left()),
++                std::abs(rTargetRect.Top() - aCurr.Top()),
++                std::abs(rTargetRect.Right() - aCurr.Right()),
++                std::abs(rTargetRect.Bottom() - aCurr.Bottom())
++            });
++            const tools::Long nMaxAllowed = std::max(rViewportSize.Width(), rViewportSize.Height()) * 2;
++
++            if (!bCurrInExpanded || nMaxDelta > nMaxAllowed)
++            {
++                SnapTo(rTargetRect);
++                return false;
++            }
++        }
++
++        const double fEffectiveDuration =
++            (fDurationMs < 0.0) ? ComputeDurationMs(CurrentRect(), rTargetRect) : fDurationMs;
++
++        mfStartLeft = mfCurrLeft;
++        mfStartTop = mfCurrTop;
++        mfStartRight = mfCurrRight;
++        mfStartBottom = mfCurrBottom;
++
++        mfTargetLeft = static_cast<double>(rTargetRect.Left());
++        mfTargetTop = static_cast<double>(rTargetRect.Top());
++        mfTargetRight = static_cast<double>(rTargetRect.Right());
++        mfTargetBottom = static_cast<double>(rTargetRect.Bottom());
++
++        maStartTime = aNow;
++        mfDurationMs = fEffectiveDuration;
++        mbHasLast = true;
++        mbAnimating = true;
++        return true;
++    }
++
++    tools::Rectangle Step(std::chrono::steady_clock::time_point aNow)
++    {
++        if (!mbAnimating)
++            return CurrentRect();
++
++        const double fElapsedMs =
++            std::chrono::duration<double, std::milli>(aNow - maStartTime).count();
++        const double t = (mfDurationMs > 0.0) ? (fElapsedMs / mfDurationMs) : 1.0;
++
++        if (t >= 1.0)
++        {
++            mfCurrLeft = mfTargetLeft;
++            mfCurrTop = mfTargetTop;
++            mfCurrRight = mfTargetRight;
++            mfCurrBottom = mfTargetBottom;
++            mbAnimating = false;
++            return TargetRect();
++        }
++
++        const double e = EaseOutCubic(t);
++        mfCurrLeft = mfStartLeft + (mfTargetLeft - mfStartLeft) * e;
++        mfCurrTop = mfStartTop + (mfTargetTop - mfStartTop) * e;
++        mfCurrRight = mfStartRight + (mfTargetRight - mfStartRight) * e;
++        mfCurrBottom = mfStartBottom + (mfTargetBottom - mfStartBottom) * e;
++
++        return CurrentRect();
++    }
++};
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+diff --git a/sc/source/ui/inc/tpview.hxx b/sc/source/ui/inc/tpview.hxx
+index 60e8b76a0..48e356171 100644
+--- a/sc/source/ui/inc/tpview.hxx
++++ b/sc/source/ui/inc/tpview.hxx
+@@ -82,6 +82,8 @@ class ScTpContentOptions : public SfxTabPage
+     std::unique_ptr<weld::Widget> m_xOutlineImg;
+     std::unique_ptr<weld::CheckButton> m_xSummaryCB;
+     std::unique_ptr<weld::Widget> m_xSummaryImg;
++    std::unique_ptr<weld::CheckButton> m_xSmoothCursorCB;
++    std::unique_ptr<weld::Widget> m_xSmoothCursorImg;
+     std::unique_ptr<weld::RadioButton> m_xThemedCursorRB;
+     std::unique_ptr<weld::RadioButton> m_xSystemCursorRB;
+     std::unique_ptr<weld::Widget> m_xCursorImg;
+diff --git a/sc/source/ui/inc/viewdata.hxx b/sc/source/ui/inc/viewdata.hxx
+index aa3f75529..5b1709cba 100644
+--- a/sc/source/ui/inc/viewdata.hxx
++++ b/sc/source/ui/inc/viewdata.hxx
+@@ -603,6 +603,7 @@ public:
+     bool    IsHScrollMode   () const            { return maOptions.GetOption(sc::ViewOption::HSCROLL); }
+     bool    IsOutlineMode   () const            { return maOptions.GetOption(sc::ViewOption::OUTLINER); }
+     bool    IsThemedCursor  () const            { return maOptions.GetOption(sc::ViewOption::THEMEDCURSOR); }
++    bool    IsSmoothCursor  () const            { return maOptions.GetOption(sc::ViewOption::SMOOTHCURSOR); }
+ 
+     bool    GetEditHighlight() const            { return bEditHighlight; }
+     void    SetEditHighlight(bool bNewHighlight) { bEditHighlight = bNewHighlight; }
+diff --git a/sc/source/ui/optdlg/tpview.cxx b/sc/source/ui/optdlg/tpview.cxx
+index 496e5fd42..08001dda1 100644
+--- a/sc/source/ui/optdlg/tpview.cxx
++++ b/sc/source/ui/optdlg/tpview.cxx
+@@ -84,6 +84,8 @@ ScTpContentOptions::ScTpContentOptions(weld::Container* pPage, weld::DialogContr
+     , m_xOutlineImg(m_xBuilder->weld_widget(u"lockoutline"_ustr))
+     , m_xSummaryCB(m_xBuilder->weld_check_button(u"cbSummary"_ustr))
+     , m_xSummaryImg(m_xBuilder->weld_widget(u"lockcbSummary"_ustr))
++    , m_xSmoothCursorCB(m_xBuilder->weld_check_button(u"cbSmoothCursor"_ustr))
++    , m_xSmoothCursorImg(m_xBuilder->weld_widget(u"lockcbSmoothCursor"_ustr))
+     , m_xThemedCursorRB(m_xBuilder->weld_radio_button(u"rbThemedCursor"_ustr))
+     , m_xSystemCursorRB(m_xBuilder->weld_radio_button(u"rbSystemCursor"_ustr))
+     , m_xCursorImg(m_xBuilder->weld_widget(u"lockCursor"_ustr))
+@@ -115,6 +117,7 @@ ScTpContentOptions::ScTpContentOptions(weld::Container* pPage, weld::DialogContr
+     m_xGuideLineCB->connect_toggled(aCBHdl);
+     m_xRowColHeaderCB->connect_toggled(aCBHdl);
+     m_xSummaryCB->connect_toggled(aCBHdl);
++    m_xSmoothCursorCB->connect_toggled(aCBHdl);
+     m_xThemedCursorRB->connect_toggled(aCBHdl);
+ }
+ 
+@@ -143,7 +146,7 @@ OUString ScTpContentOptions::GetAllStrings()
+     OUString checkButton[]
+         = { u"formula"_ustr,   u"nil"_ustr,          u"annot"_ustr,   u"formulamark"_ustr, u"value"_ustr,  u"anchor"_ustr,
+             u"rangefind"_ustr, u"rowcolheader"_ustr, u"hscroll"_ustr, u"vscroll"_ustr,     u"tblreg"_ustr, u"outline"_ustr,
+-            u"cbSummary"_ustr, u"synczoom"_ustr,     u"break"_ustr,   u"guideline"_ustr };
++            u"cbSummary"_ustr, u"cbSmoothCursor"_ustr, u"synczoom"_ustr,     u"break"_ustr,   u"guideline"_ustr };
+ 
+     for (const auto& check : checkButton)
+     {
+@@ -175,6 +178,7 @@ bool    ScTpContentOptions::FillItemSet( SfxItemSet* rCoreSet )
+         m_xOutlineCB->get_state_changed_from_saved() ||
+         m_xBreakCB->get_state_changed_from_saved() ||
+         m_xSummaryCB->get_state_changed_from_saved() ||
++        m_xSmoothCursorCB->get_state_changed_from_saved() ||
+         m_xThemedCursorRB->get_state_changed_from_saved() ||
+         m_xGuideLineCB->get_state_changed_from_saved())
+     {
+@@ -235,6 +239,7 @@ void    ScTpContentOptions::Reset( const SfxItemSet* rCoreSet )
+     m_xTblRegCB ->set_active( m_xLocalOptions->GetOption(sc::ViewOption::TABCONTROLS) );
+     m_xOutlineCB->set_active( m_xLocalOptions->GetOption(sc::ViewOption::OUTLINER) );
+     m_xSummaryCB->set_active( m_xLocalOptions->GetOption(sc::ViewOption::SUMMARY) );
++    m_xSmoothCursorCB->set_active( m_xLocalOptions->GetOption(sc::ViewOption::SMOOTHCURSOR) );
+     if ( m_xLocalOptions->GetOption(sc::ViewOption::THEMEDCURSOR) )
+         m_xThemedCursorRB->set_active( true );
+     else
+@@ -343,6 +348,10 @@ void    ScTpContentOptions::Reset( const SfxItemSet* rCoreSet )
+     m_xSummaryCB->set_sensitive(!bReadOnly);
+     m_xSummaryImg->set_visible(bReadOnly);
+ 
++    bReadOnly = officecfg::Office::Calc::Layout::Window::SmoothCursor::isReadOnly();
++    m_xSmoothCursorCB->set_sensitive(!bReadOnly);
++    m_xSmoothCursorImg->set_visible(bReadOnly);
++
+     bReadOnly = officecfg::Office::Calc::Layout::Window::ThemedCursor::isReadOnly();
+     m_xThemedCursorRB->set_sensitive(!bReadOnly);
+     m_xSystemCursorRB->set_sensitive(!bReadOnly);
+@@ -372,6 +381,7 @@ void    ScTpContentOptions::Reset( const SfxItemSet* rCoreSet )
+     m_xBreakCB->save_state();
+     m_xGuideLineCB->save_state();
+     m_xSummaryCB->save_state();
++    m_xSmoothCursorCB->save_state();
+     m_xThemedCursorRB->save_state();
+ }
+ 
+@@ -437,6 +447,8 @@ IMPL_LINK( ScTpContentOptions, CBHdl, weld::Toggleable&, rBtn, void )
+         eOption = sc::ViewOption::HEADER;
+     else if ( m_xSummaryCB.get()  == &rBtn )
+         eOption = sc::ViewOption::SUMMARY;
++    else if ( m_xSmoothCursorCB.get() == &rBtn )
++        eOption = sc::ViewOption::SMOOTHCURSOR;
+     else if ( m_xThemedCursorRB.get() == &rBtn )
+         eOption = sc::ViewOption::THEMEDCURSOR;
+ 
+diff --git a/sc/source/ui/view/gridwin.cxx b/sc/source/ui/view/gridwin.cxx
+index d4a62c549..087806f9f 100644
+--- a/sc/source/ui/view/gridwin.cxx
++++ b/sc/source/ui/view/gridwin.cxx
+@@ -19,6 +19,8 @@
+ 
+ #include <scitems.hxx>
+ 
++#include <algorithm>
++#include <chrono>
+ #include <cstdlib>
+ #include <memory>
+ #include <editeng/adjustitem.hxx>
+@@ -395,6 +397,7 @@ ScGridWindow::ScGridWindow( vcl::Window* pParent, ScViewData& rData, ScSplitPos
+             aDrawMouseDownPos( 0,0 ),
+             aRFSelectedCorned( NONE ),
+             maShowPageBreaksTimer("ScGridWindow maShowPageBreaksTimer"),
++            maSmoothCursorTimer("sc ScGridWindow SmoothCursorTimer"),
+             bEEMouse( false ),
+             bDPMouse( false ),
+             bRFMouse( false ),
+@@ -446,6 +449,10 @@ ScGridWindow::ScGridWindow( vcl::Window* pParent, ScViewData& rData, ScSplitPos
+     bInitialPageBreaks = true;
+     maShowPageBreaksTimer.SetInvokeHandler(LINK(this, ScGridWindow, InitiatePageBreaksTimer));
+     maShowPageBreaksTimer.SetTimeout(1);
++
++    maSmoothCursorTimer.SetInvokeHandler(LINK(this, ScGridWindow, SmoothCursorTimerHdl));
++    maSmoothCursorTimer.SetPriority(TaskPriority::DEFAULT_IDLE);
++    maSmoothCursorTimer.SetTimeout(10);
+ }
+ 
+ ScGridWindow::~ScGridWindow()
+@@ -456,6 +463,7 @@ ScGridWindow::~ScGridWindow()
+ void ScGridWindow::dispose()
+ {
+     maShowPageBreaksTimer.Stop();
++    maSmoothCursorTimer.Stop();
+ 
+     ImpDestroyOverlayObjects();
+ 
+@@ -5234,6 +5242,12 @@ void ScGridWindow::ScrollPixel( tools::Long nDifX, tools::Long nDifY )
+     Scroll( nDifX, nDifY, ScrollFlags::Children );
+     SetMapMode( GetDrawMapMode() );             // generated shifted MapMode
+ 
++    maCursorAnim.ShiftBy(nDifX, nDifY);
++    maAutoFillAnim.ShiftBy(nDifX, nDifY);
++    maSelectionAnim.ShiftBy(nDifX, nDifY);
++    mnLastAnimPosX = mrViewData.GetPosX(eHWhich);
++    mnLastAnimPosY = mrViewData.GetPosY(eVWhich);
++
+     UpdateEditViewPos();
+ 
+     DrawAfterScroll();
+@@ -6413,6 +6427,11 @@ void ScGridWindow::UpdateAllOverlays()
+ 
+ void ScGridWindow::DeleteCursorOverlay()
+ {
++    maCursorAnim.Reset();
++    mnLastCursorCol = -1;
++    mnLastCursorRow = -1;
++    StartSmoothCursorTimerIfNeeded();
++
+     if (comphelper::LibreOfficeKit::isActive() && mrViewData.HasEditView(eWhich))
+         return;
+     ScTabViewShell* pViewShell = mrViewData.GetViewShell();
+@@ -6421,6 +6440,89 @@ void ScGridWindow::DeleteCursorOverlay()
+     mpOOCursors.reset();
+ }
+ 
++bool ScGridWindow::IsSmoothCursorEnabled() const
++{
++    return !comphelper::LibreOfficeKit::isActive()
++        && !Application::IsHeadlessModeEnabled()
++        && !MiscSettings::GetUseReducedAnimation()
++        && mrViewData.IsSmoothCursor();
++}
++
++void ScGridWindow::CancelSmoothCursorAnimations()
++{
++    maSmoothCursorTimer.Stop();
++    maCursorAnim.Reset();
++    maAutoFillAnim.Reset();
++    maSelectionAnim.Reset();
++    mnLastCursorCol = -1;
++    mnLastCursorRow = -1;
++    maLastAutoFillPos.SetInvalid();
++    mbHasLastSelectionRange = false;
++}
++
++void ScGridWindow::CheckSmoothAnimContext()
++{
++    const SCTAB nTab = mrViewData.CurrentTabForData();
++    const double fZoomX = mrViewData.GetZoomX();
++    const double fZoomY = mrViewData.GetZoomY();
++    const SCCOL nPosX = mrViewData.GetPosX(eHWhich);
++    const SCROW nPosY = mrViewData.GetPosY(eVWhich);
++    if (mnLastAnimTab != nTab || mfLastAnimZoomX != fZoomX || mfLastAnimZoomY != fZoomY
++        || mnLastAnimPosX != nPosX || mnLastAnimPosY != nPosY)
++    {
++        CancelSmoothCursorAnimations();
++        mnLastAnimTab = nTab;
++        mfLastAnimZoomX = fZoomX;
++        mfLastAnimZoomY = fZoomY;
++        mnLastAnimPosX = nPosX;
++        mnLastAnimPosY = nPosY;
++    }
++}
++
++void ScGridWindow::StartSmoothCursorTimerIfNeeded()
++{
++    if (maCursorAnim.mbAnimating || maAutoFillAnim.mbAnimating || maSelectionAnim.mbAnimating)
++    {
++        if (!maSmoothCursorTimer.IsActive())
++            maSmoothCursorTimer.Start();
++    }
++    else
++    {
++        maSmoothCursorTimer.Stop();
++    }
++}
++
++IMPL_LINK_NOARG(ScGridWindow, SmoothCursorTimerHdl, Timer*, void)
++{
++    if (isDisposed() || !IsSmoothCursorEnabled())
++    {
++        CancelSmoothCursorAnimations();
++        return;
++    }
++
++    const MapMode aDrawMode = GetDrawMapMode();
++    const MapMode aOldMode = GetMapMode();
++    comphelper::ScopeGuard aMapModeGuard(
++        [&aOldMode, &aDrawMode, this] {
++            if (aOldMode != aDrawMode)
++                SetMapMode(aOldMode);
++        }
++    );
++    if (aOldMode != aDrawMode)
++        SetMapMode(aDrawMode);
++
++    const auto aNow = std::chrono::steady_clock::now();
++    if (maCursorAnim.mbAnimating)
++        ApplyCursorOverlayRect(maCursorAnim.Step(aNow));
++    if (maAutoFillAnim.mbAnimating)
++        ApplyAutoFillOverlayRect(maAutoFillAnim.Step(aNow));
++    if (maSelectionAnim.mbAnimating)
++        ApplySelectionOverlayRect(maSelectionAnim.Step(aNow));
++
++    if (!maCursorAnim.mbAnimating && !maAutoFillAnim.mbAnimating && !maSelectionAnim.mbAnimating)
++        maSmoothCursorTimer.Stop();
++}
++
+ void ScGridWindow::DeleteCopySourceOverlay()
+ {
+     mpOOSelectionBorder.reset();
+@@ -6686,6 +6788,116 @@ void updateLibreOfficeKitAutoFill(const ScViewData& rViewData, tools::Rectangle
+ 
+ } //end anonymous namespace
+ 
++void ScGridWindow::ApplyCursorOverlayRect(const tools::Rectangle& rRect)
++{
++    // #i70788# get the OverlayManager safely
++    rtl::Reference<sdr::overlay::OverlayManager> xOverlayManager = getOverlayManager();
++    if (!xOverlayManager.is())
++        return;
++
++    const float fScaleFactor = GetDPIScaleFactor();
++    const tools::Long nCursorWidth = 1 * fScaleFactor;
++
++    tools::Rectangle aLeft = rRect;
++    aLeft.AdjustTop(-nCursorWidth);
++    aLeft.AdjustBottom(nCursorWidth);
++    aLeft.SetRight(aLeft.Left());
++    aLeft.AdjustLeft(-nCursorWidth);
++
++    tools::Rectangle aRight = rRect;
++    aRight.AdjustTop(-nCursorWidth);
++    aRight.AdjustBottom(nCursorWidth);
++    aRight.SetLeft(aRight.Right());
++    aRight.AdjustRight(nCursorWidth);
++
++    tools::Rectangle aTop = rRect;
++    aTop.SetBottom(aTop.Top());
++    aTop.AdjustTop(-nCursorWidth);
++
++    tools::Rectangle aBottom = rRect;
++    aBottom.SetTop(aBottom.Bottom());
++    aBottom.AdjustBottom(nCursorWidth);
++
++    ScModule* mod = ScModule::get();
++    Color aCursorColor = mod->GetColorConfig().GetColorValue(svtools::CALCCELLFOCUS).nColor;
++    if (mrViewData.GetActivePart() != eWhich)
++        // non-active pane uses a different color.
++        aCursorColor = mod->GetColorConfig().GetColorValue(svtools::CALCPAGEBREAKAUTOMATIC).nColor;
++
++    std::vector<basegfx::B2DRange> aRanges;
++    const basegfx::B2DHomMatrix aTransform(GetOutDev()->GetInverseViewTransformation());
++
++    // tdf#143733, tdf#145080 - improve border visibility
++    // constants picked for maximum consistency at 100% and adequate response on zoom
++    // line width = 1.5 at 100% (0.75 left +/- 0.75 right), 50% = 1, 200% = 1.25, 400% = 2.25
++    const double fCurZoom(mrViewData.GetZoomX());
++    const double fMinSize = 0.25 * GetDPIScaleFactor();
++    const double fAdjust(fMinSize + mrViewData.GetZoomX() * 0.5);
++    int nAdjustPixel(o3tl::convert(fAdjust, o3tl::Length::pt, o3tl::Length::px));
++    // If zoom level is 50% or greater the rectangles must be at least 1 pixel thick
++    if (fCurZoom >= 0.5)
++        nAdjustPixel = std::max(1, nAdjustPixel);
++
++    // Below each rectangle is adjusted so that they have thickness of nAdjustPixel
++    basegfx::B2DRange aRBLeft(aLeft.Left() - nAdjustPixel, aLeft.Top() - nAdjustPixel,
++                              aLeft.Right(), aLeft.Bottom() + nAdjustPixel);
++    aRBLeft.transform(aTransform);
++    aRanges.push_back(aRBLeft);
++
++    basegfx::B2DRange aRBRight(aRight.Left(), aRight.Top() - nAdjustPixel,
++                               aRight.Right() + nAdjustPixel, aRight.Bottom() + nAdjustPixel);
++    aRBRight.transform(aTransform);
++    aRanges.push_back(aRBRight);
++
++    basegfx::B2DRange aRBTop(aTop.Left() - nAdjustPixel, aTop.Top() - nAdjustPixel,
++                             aTop.Right() + nAdjustPixel, aTop.Bottom());
++    aRBTop.transform(aTransform);
++    aRanges.push_back(aRBTop);
++
++    basegfx::B2DRange aRBBottom(aBottom.Left() - nAdjustPixel, aBottom.Top(),
++                                aBottom.Right() + nAdjustPixel, aBottom.Bottom() + nAdjustPixel);
++    aRBBottom.transform(aTransform);
++    aRanges.push_back(aRBBottom);
++
++    // Internal white contrast rectangle
++    std::vector<basegfx::B2DRange> aRangesInternal;
++    basegfx::B2DRange aRBInternal(aLeft.Right(), aTop.Bottom(),
++                                  aRight.Left() - 1, aBottom.Top() - 1);
++    aRBInternal.transform(aTransform);
++    aRangesInternal.push_back(aRBInternal);
++
++    if (mpOOCursors && mpOOCursors->count() == 2)
++    {
++        auto* pOuter = dynamic_cast<sdr::overlay::OverlaySelection*>(&mpOOCursors->getOverlayObject(0));
++        auto* pInner = dynamic_cast<sdr::overlay::OverlaySelection*>(&mpOOCursors->getOverlayObject(1));
++        if (pOuter && pInner && pOuter->getBaseColor() == aCursorColor)
++        {
++            pOuter->setRanges(std::move(aRanges));
++            pInner->setRanges(std::move(aRangesInternal));
++            return;
++        }
++    }
++
++    mpOOCursors.reset();
++    std::unique_ptr<sdr::overlay::OverlayObject> pOverlay(new sdr::overlay::OverlaySelection(
++        sdr::overlay::OverlayType::Solid,
++        aCursorColor,
++        std::move(aRanges),
++        false, false));
++
++    std::unique_ptr<sdr::overlay::OverlayObject> pOverlayInternal(new sdr::overlay::OverlaySelection(
++        sdr::overlay::OverlayType::NoFill,
++        COL_WHITE,
++        std::move(aRangesInternal),
++        true, false));
++
++    xOverlayManager->add(*pOverlay);
++    xOverlayManager->add(*pOverlayInternal);
++    mpOOCursors.reset(new sdr::overlay::OverlayObjectList);
++    mpOOCursors->append(std::move(pOverlay));
++    mpOOCursors->append(std::move(pOverlayInternal));
++}
++
+ void ScGridWindow::UpdateCursorOverlay()
+ {
+     ScDocument& rDoc = mrViewData.GetDocument();
+@@ -6701,14 +6913,14 @@ void ScGridWindow::UpdateCursorOverlay()
+     if (aOldMode != aDrawMode)
+         SetMapMode(aDrawMode);
+ 
+-    // Existing OverlayObjects may be transformed in later versions.
+-    // For now, just re-create them.
+-
+-    DeleteCursorOverlay();
+-
+-    std::vector<tools::Rectangle> aPixelRects;
++    const bool bSmooth = IsSmoothCursorEnabled();
++    if (!bSmooth)
++    {
++        CancelSmoothCursorAnimations();
++        DeleteCursorOverlay();
++    }
+ 
+-    //  determine the cursor rectangles in pixels (moved from ScGridWindow::DrawCursor)
++    //  determine the cursor rectangle in pixels (moved from ScGridWindow::DrawCursor)
+ 
+     SCTAB nTab = mrViewData.CurrentTabForData();
+     SCCOL nX = mrViewData.GetCurX();
+@@ -6719,7 +6931,11 @@ void ScGridWindow::UpdateCursorOverlay()
+     if (!comphelper::LibreOfficeKit::isActive() && !maVisibleRange.isInside(nX, nY))
+     {
+         if (maVisibleRange.mnCol2 < nX || maVisibleRange.mnRow2 < nY)
++        {
++            if (bSmooth)
++                DeleteCursorOverlay();
+             return;     // no further check needed, nothing visible
++        }
+ 
+         if (pPattern)
+         {
+@@ -6727,13 +6943,21 @@ void ScGridWindow::UpdateCursorOverlay()
+             // merged cells if the view position is part of merged cells.
+             const ScMergeAttr& rMerge = pPattern->GetItem(ATTR_MERGE);
+             if (rMerge.GetColMerge() <= 1 && rMerge.GetRowMerge() <= 1)
++            {
++                if (bSmooth)
++                    DeleteCursorOverlay();
+                 return;     // not merged and invisible
++            }
+ 
+             SCCOL nX2 = nX + rMerge.GetColMerge() - 1;
+             SCROW nY2 = nY + rMerge.GetRowMerge() - 1;
+             // Check if the middle or tail of the merged range is visible.
+             if (maVisibleRange.mnCol1 > nX2 || maVisibleRange.mnRow1 > nY2)
++            {
++                if (bSmooth)
++                    DeleteCursorOverlay();
+                 return;     // no visible part
++            }
+         }
+     }
+ 
+@@ -6757,6 +6981,7 @@ void ScGridWindow::UpdateCursorOverlay()
+         bVis = ( nEndX>=mrViewData.GetPosX(eHWhich) && nEndY>=mrViewData.GetPosY(eVWhich) );
+     }
+ 
++    std::optional<tools::Rectangle> aTargetCellRect;
+     if ( bVis && !bOverlapped && !mrViewData.HasEditView(eWhich) && mrViewData.IsActive() )
+     {
+         Point aScrPos = mrViewData.GetScrPos( nX, nY, eWhich, true );
+@@ -6783,121 +7008,41 @@ void ScGridWindow::UpdateCursorOverlay()
+             if (bLayoutRTL)
+                 aScrPos.AdjustX( -(nSizeXPix - 2) );       // move instead of mirroring
+ 
+-            // show the cursor as 4 (thin) rectangles
+-            tools::Rectangle aRect(aScrPos, Size(nSizeXPix, nSizeYPix));
+-
+-            float fScaleFactor = GetDPIScaleFactor();
+-
+-            tools::Long aCursorWidth = 1 * fScaleFactor;
+-
+-            tools::Rectangle aLeft = aRect;
+-            aLeft.AdjustTop( -aCursorWidth );
+-            aLeft.AdjustBottom(aCursorWidth );
+-            aLeft.SetRight( aLeft.Left() );
+-            aLeft.AdjustLeft( -aCursorWidth );
+-
+-            tools::Rectangle aRight = aRect;
+-            aRight.AdjustTop( -aCursorWidth );
+-            aRight.AdjustBottom(aCursorWidth );
+-            aRight.SetLeft( aRight.Right() );
+-            aRight.AdjustRight(aCursorWidth );
+-
+-            tools::Rectangle aTop = aRect;
+-            aTop.SetBottom( aTop.Top() );
+-            aTop.AdjustTop( -aCursorWidth );
+-
+-            tools::Rectangle aBottom = aRect;
+-            aBottom.SetTop( aBottom.Bottom() );
+-            aBottom.AdjustBottom(aCursorWidth );
+-
+-            aPixelRects.push_back(aLeft);
+-            aPixelRects.push_back(aRight);
+-            aPixelRects.push_back(aTop);
+-            aPixelRects.push_back(aBottom);
++            aTargetCellRect.emplace(aScrPos, Size(nSizeXPix, nSizeYPix));
+         }
+     }
+ 
+-    if ( !aPixelRects.empty() )
++    if ( !aTargetCellRect )
+     {
+-        if (comphelper::LibreOfficeKit::isActive())
+-        {
+-            mpOOCursors.reset(new sdr::overlay::OverlayObjectList);
+-            updateKitCellCursor(nullptr);
+-        }
+-        else
+-        {
+-            // #i70788# get the OverlayManager safely
+-            rtl::Reference<sdr::overlay::OverlayManager> xOverlayManager = getOverlayManager();
++        if (bSmooth)
++            DeleteCursorOverlay();
++        return;
++    }
+ 
+-            if (xOverlayManager.is())
+-            {
+-                ScModule* mod = ScModule::get();
+-                Color aCursorColor = mod->GetColorConfig().GetColorValue(svtools::CALCCELLFOCUS).nColor;
+-                if (mrViewData.GetActivePart() != eWhich)
+-                    // non-active pane uses a different color.
+-                    aCursorColor = mod->GetColorConfig().GetColorValue(svtools::CALCPAGEBREAKAUTOMATIC).nColor;
+-                std::vector< basegfx::B2DRange > aRanges;
+-                const basegfx::B2DHomMatrix aTransform(GetOutDev()->GetInverseViewTransformation());
++    if (comphelper::LibreOfficeKit::isActive())
++    {
++        mpOOCursors.reset(new sdr::overlay::OverlayObjectList);
++        updateKitCellCursor(nullptr);
++    }
++    else if (!bSmooth)
++    {
++        ApplyCursorOverlayRect(*aTargetCellRect);
++    }
++    else
++    {
++        CheckSmoothAnimContext();
+ 
+-                // tdf#143733, tdf#145080 - improve border visibility
+-                // constants picked for maximum consistency at 100% and adequate response on zoom
+-                // line width = 1.5 at 100% (0.75 left +/- 0.75 right), 50% = 1, 200% = 1.25, 400% = 2.25
+-                const double fCurZoom(mrViewData.GetZoomX());
+-                const double fMinSize = 0.25 * GetDPIScaleFactor();
+-                const double fAdjust(fMinSize + mrViewData.GetZoomX() * 0.5);
+-                int nAdjustPixel(o3tl::convert(fAdjust, o3tl::Length::pt, o3tl::Length::px));
+-                // If zoom level is 50% or greater the rectangles must be at least 1 pixel thick
+-                if (fCurZoom >= 0.5)
+-                    nAdjustPixel = std::max(1, nAdjustPixel);
+-
+-                // Below each rectangle is adjusted so that they have thickness of nAdjustPixel
+-                // Left rectangle
+-                basegfx::B2DRange aRBLeft(aPixelRects[0].Left() - nAdjustPixel, aPixelRects[0].Top() - nAdjustPixel,
+-                                          aPixelRects[0].Right(), aPixelRects[0].Bottom() + nAdjustPixel);
+-                aRBLeft.transform(aTransform);
+-                aRanges.push_back(aRBLeft);
+-                // Right rectangle
+-                basegfx::B2DRange aRBRight(aPixelRects[1].Left(), aPixelRects[1].Top() - nAdjustPixel,
+-                                           aPixelRects[1].Right() + nAdjustPixel, aPixelRects[1].Bottom() + nAdjustPixel);
+-                aRBRight.transform(aTransform);
+-                aRanges.push_back(aRBRight);
+-                // Top rectangle
+-                basegfx::B2DRange aRBTop(aPixelRects[2].Left() - nAdjustPixel, aPixelRects[2].Top() - nAdjustPixel,
+-                                         aPixelRects[2].Right() + nAdjustPixel, aPixelRects[2].Bottom());
+-                aRBTop.transform(aTransform);
+-                aRanges.push_back(aRBTop);
+-                // Bottom rectangle
+-                basegfx::B2DRange aRBBottom(aPixelRects[3].Left() - nAdjustPixel, aPixelRects[3].Top(),
+-                                            aPixelRects[3].Right() + nAdjustPixel, aPixelRects[3].Bottom() + nAdjustPixel);
+-                aRBBottom.transform(aTransform);
+-                aRanges.push_back(aRBBottom);
++        const bool bCellMoved = (mnLastCursorCol != nX || mnLastCursorRow != nY);
++        mnLastCursorCol = nX;
++        mnLastCursorRow = nY;
+ 
+-                std::unique_ptr<sdr::overlay::OverlayObject> pOverlay(new sdr::overlay::OverlaySelection(
+-                    sdr::overlay::OverlayType::Solid,
+-                    aCursorColor,
+-                    std::move(aRanges),
+-                    false, false));
+-
+-                // Internal white contrast rectangle
+-                std::vector< basegfx::B2DRange > aRangesInternal;
+-                basegfx::B2DRange aRBInternal(aPixelRects[0].Right(), aPixelRects[2].Bottom(),
+-                                              aPixelRects[1].Left() - 1, aPixelRects[3].Top() - 1);
+-                aRBInternal.transform(aTransform);
+-                aRangesInternal.push_back(aRBInternal);
+-
+-                std::unique_ptr<sdr::overlay::OverlayObject> pOverlayInternal(new sdr::overlay::OverlaySelection(
+-                    sdr::overlay::OverlayType::NoFill,
+-                    COL_WHITE,
+-                    std::move(aRangesInternal),
+-                    true, false));
++        if ((bCellMoved && maCursorAnim.mbHasLast) || maCursorAnim.mbAnimating)
++            maCursorAnim.StartOrRetarget(*aTargetCellRect, std::chrono::steady_clock::now(), GetOutputSizePixel());
++        else
++            maCursorAnim.SnapTo(*aTargetCellRect);
+ 
+-                xOverlayManager->add(*pOverlay);
+-                xOverlayManager->add(*pOverlayInternal);
+-                mpOOCursors.reset(new sdr::overlay::OverlayObjectList);
+-                mpOOCursors->append(std::move(pOverlay));
+-                mpOOCursors->append(std::move(pOverlayInternal));
+-            }
+-        }
++        ApplyCursorOverlayRect(maCursorAnim.CurrentRect());
++        StartSmoothCursorTimerIfNeeded();
+     }
+ }
+ 
+@@ -6915,7 +7060,49 @@ void ScGridWindow::GetCellSelection(std::vector<tools::Rectangle>& rLogicRects)
+ 
+ void ScGridWindow::DeleteSelectionOverlay()
+ {
++    maSelectionAnim.Reset();
++    mbHasLastSelectionRange = false;
++    StartSmoothCursorTimerIfNeeded();
++    mpOOSelection.reset();
++}
++
++void ScGridWindow::ApplySelectionOverlayRect(const tools::Rectangle& rSelRect)
++{
++    const Color aHighlight(SvtOptionsDrawinglayer::getHilightColor());
++
++    if (mpOOSelection && mpOOSelection->count() == 1)
++    {
++        auto* pSel = dynamic_cast<sdr::overlay::OverlaySelection*>(&mpOOSelection->getOverlayObject(0));
++        if (pSel && pSel->getBaseColor() == aHighlight)
++        {
++            const basegfx::B2DHomMatrix aTransform(GetOutDev()->GetInverseViewTransformation());
++            const bool bLayoutRTL = mrViewData.GetDocument().IsLayoutRTL(mrViewData.CurrentTabForData());
++            std::vector<basegfx::B2DRange> aRanges;
++            if (bLayoutRTL)
++            {
++                basegfx::B2DRange aRB(rSelRect.Left(), rSelRect.Top() - 1, rSelRect.Right() + 1, rSelRect.Bottom());
++                aRB.transform(aTransform);
++                aRanges.push_back(aRB);
++            }
++            else
++            {
++                basegfx::B2DRange aRB(rSelRect.Left() - 1, rSelRect.Top() - 1, rSelRect.Right(), rSelRect.Bottom());
++                aRB.transform(aTransform);
++                aRanges.push_back(aRB);
++            }
++            pSel->setRanges(std::move(aRanges));
++            return;
++        }
++    }
++
+     mpOOSelection.reset();
++    std::unique_ptr<sdr::overlay::OverlayObject> pOverlay =
++        DrawOverlay({rSelRect}, aHighlight, true, true, sdr::overlay::OverlayType::Transparent);
++    if (pOverlay)
++    {
++        mpOOSelection.reset(new sdr::overlay::OverlayObjectList);
++        mpOOSelection->append(std::move(pOverlay));
++    }
+ }
+ 
+ std::unique_ptr<sdr::overlay::OverlayObject> ScGridWindow::DrawOverlay(const std::vector<tools::Rectangle>& rRects, const Color& rColor, bool bBorder, bool bContrastOutline, sdr::overlay::OverlayType eOverlayType)
+@@ -6970,7 +7157,6 @@ void ScGridWindow::UpdateSelectionOverlay()
+     if (aOldMode != aDrawMode)
+         SetMapMode(aDrawMode);
+ 
+-    DeleteSelectionOverlay();
+     std::vector<tools::Rectangle> aRects;
+     if (comphelper::LibreOfficeKit::isActive() &&
+             comphelper::LibreOfficeKit::isCompatFlagSet(
+@@ -6979,17 +7165,54 @@ void ScGridWindow::UpdateSelectionOverlay()
+     else
+         GetSelectionRects(aRects);
+ 
++    const bool bSmooth = IsSmoothCursorEnabled();
+     if (!aRects.empty() && mrViewData.IsActive())
+     {
+-        // #i70788# get the OverlayManager safely
+-        rtl::Reference<sdr::overlay::OverlayManager> xOverlayManager = getOverlayManager();
+         if (comphelper::LibreOfficeKit::isActive())
+         {
++            DeleteSelectionOverlay();
+             // notify the LibreOfficeKit too
+             UpdateKitSelection(aRects);
+         }
++        else if (bSmooth && aRects.size() == 1)
++        {
++            ScRange aCurRange;
++            const ScMarkType eMarkType = mrViewData.GetSimpleArea(aCurRange);
++            const bool bSimple = (eMarkType == SC_MARK_SIMPLE || eMarkType == SC_MARK_SIMPLE_FILTERED);
++            if (!bSimple)
++            {
++                DeleteSelectionOverlay();
++                const Color aHighlight(SvtOptionsDrawinglayer::getHilightColor());
++                std::unique_ptr<sdr::overlay::OverlayObject> pOverlay = DrawOverlay(aRects, aHighlight, true, true, sdr::overlay::OverlayType::Transparent);
++                if (pOverlay) {
++                    mpOOSelection.reset(new sdr::overlay::OverlayObjectList);
++                    mpOOSelection->append(std::move(pOverlay));
++                }
++                return;
++            }
++
++            CheckSmoothAnimContext();
++            const tools::Rectangle& aTargetRect = aRects[0];
++
++            // Seed from the current active cell cursor so Shift+Arrow expands smoothly from it.
++            if (!maSelectionAnim.mbHasLast && maCursorAnim.mbHasLast)
++                maSelectionAnim.SnapTo(maCursorAnim.CurrentRect());
++
++            const bool bRangeChanged = (!mbHasLastSelectionRange || maLastSelectionRange != aCurRange);
++            maLastSelectionRange = aCurRange;
++            mbHasLastSelectionRange = true;
++
++            if ((bRangeChanged && maSelectionAnim.mbHasLast) || maSelectionAnim.mbAnimating)
++                maSelectionAnim.StartOrRetarget(aTargetRect, std::chrono::steady_clock::now(), GetOutputSizePixel());
++            else
++                maSelectionAnim.SnapTo(aTargetRect);
++
++            ApplySelectionOverlayRect(maSelectionAnim.CurrentRect());
++            StartSmoothCursorTimerIfNeeded();
++        }
+         else
+         {
++            DeleteSelectionOverlay();
+             const Color aHighlight(SvtOptionsDrawinglayer::getHilightColor());
+             std::unique_ptr<sdr::overlay::OverlayObject> pOverlay = DrawOverlay(aRects, aHighlight, true, true, sdr::overlay::OverlayType::Transparent);
+             if (pOverlay) {
+@@ -7000,6 +7223,7 @@ void ScGridWindow::UpdateSelectionOverlay()
+     }
+     else
+     {
++        DeleteSelectionOverlay();
+         ScTabViewShell* pViewShell = mrViewData.GetViewShell();
+         pViewShell->libreOfficeKitViewCallback(LOK_CALLBACK_TEXT_SELECTION, "EMPTY"_ostr);
+         pViewShell->libreOfficeKitViewCallback(LOK_CALLBACK_CELL_SELECTION_AREA, "EMPTY"_ostr);
+@@ -7118,11 +7342,14 @@ void ScGridWindow::UpdateHighlightOverlay()
+ 
+ void ScGridWindow::DeleteAutoFillOverlay()
+ {
++    maAutoFillAnim.Reset();
++    maLastAutoFillPos.SetInvalid();
++    StartSmoothCursorTimerIfNeeded();
+     mpOOAutoFill.reset();
+     mpAutoFillRect.reset();
+ }
+ 
+-std::unique_ptr<sdr::overlay::OverlayObjectList> ScGridWindow::DrawFillMarker(SCCOL nX, SCROW nY, std::optional<tools::Rectangle>& rRect, bool bIsTableArea)
++tools::Rectangle ScGridWindow::ComputeFillMarkerRect(SCCOL nX, SCROW nY) const
+ {
+     SCTAB nTab = mrViewData.CurrentTabForData();
+     ScDocument& rDoc = mrViewData.GetDocument();
+@@ -7139,16 +7366,6 @@ std::unique_ptr<sdr::overlay::OverlayObjectList> ScGridWindow::DrawFillMarker(SC
+     tools::Long nSizeYPix;
+     mrViewData.GetMergeSizePixel( nX, nY, nSizeXPix, nSizeYPix );
+ 
+-    // Consider the case of merged cells to determine where to place the AutoFill handle
+-    SCCOL nX2 = mrViewData.GetCurX();
+-    SCCOL nY2 = mrViewData.GetCurY();
+-    const ScMergeAttr& rMerge = rDoc.GetAttr(nX2, nY2, nTab, ATTR_MERGE);
+-    if (rMerge.GetColMerge() >= 1 || rMerge.GetRowMerge() >= 1)
+-    {
+-        nX2 += rMerge.GetColMerge() - 1;
+-        nY2 += rMerge.GetRowMerge() - 1;
+-    }
+-
+     if (bLayoutRTL && !comphelper::LibreOfficeKit::isActive())
+         aFillPos.AdjustX( -(nSizeXPix + (aFillHandleSize.Width() / 2)) );
+     else
+@@ -7157,7 +7374,76 @@ std::unique_ptr<sdr::overlay::OverlayObjectList> ScGridWindow::DrawFillMarker(SC
+     aFillPos.AdjustY(nSizeYPix);
+     aFillPos.AdjustY( -(aFillHandleSize.Height() / 2) );
+ 
+-    tools::Rectangle aFillRect(aFillPos, aFillHandleSize);
++    return tools::Rectangle(aFillPos, aFillHandleSize);
++}
++
++void ScGridWindow::ApplyAutoFillOverlayRect(const tools::Rectangle& rFillRect)
++{
++    rtl::Reference<sdr::overlay::OverlayManager> xOverlayManager = getOverlayManager();
++    if (!xOverlayManager.is())
++        return;
++
++    const basegfx::B2DHomMatrix aTransform(GetOutDev()->GetInverseViewTransformation());
++
++    // Outer rectangle (always white for contrast)
++    std::vector<basegfx::B2DRange> aRangesOuter;
++    basegfx::B2DRange aRBOuter = vcl::unotools::b2DRectangleFromRectangle(rFillRect);
++    aRBOuter.transform(aTransform);
++    aRangesOuter.push_back(aRBOuter);
++
++    // Inner rectangle
++    std::vector<basegfx::B2DRange> aRangesInner;
++    tools::Rectangle aRectInner(rFillRect);
++    aRectInner.AdjustTop(1);
++    aRectInner.AdjustBottom(-1);
++    aRectInner.AdjustLeft(1);
++    aRectInner.AdjustRight(-1);
++    basegfx::B2DRange aRBInner = vcl::unotools::b2DRectangleFromRectangle(aRectInner);
++    aRBInner.transform(aTransform);
++    aRangesInner.push_back(aRBInner);
++
++    ScModule* mod = ScModule::get();
++    Color aHandleColor = mod->GetColorConfig().GetColorValue(svtools::CALCCELLFOCUS).nColor;
++    if (mrViewData.GetActivePart() != eWhich)
++        // non-active pane uses a different color.
++        aHandleColor = mod->GetColorConfig().GetColorValue(svtools::CALCPAGEBREAKAUTOMATIC).nColor;
++
++    if (mpOOAutoFill && mpOOAutoFill->count() == 2)
++    {
++        auto* pOuter = dynamic_cast<sdr::overlay::OverlaySelection*>(&mpOOAutoFill->getOverlayObject(0));
++        auto* pInner = dynamic_cast<sdr::overlay::OverlaySelection*>(&mpOOAutoFill->getOverlayObject(1));
++        if (pOuter && pInner && pInner->getBaseColor() == aHandleColor)
++        {
++            pOuter->setRanges(std::move(aRangesOuter));
++            pInner->setRanges(std::move(aRangesInner));
++            return;
++        }
++    }
++
++    mpOOAutoFill.reset();
++    std::unique_ptr<sdr::overlay::OverlayObject> pOverlayOuter(new sdr::overlay::OverlaySelection(
++        sdr::overlay::OverlayType::Solid,
++        COL_WHITE,
++        std::move(aRangesOuter),
++        false, false));
++
++    std::unique_ptr<sdr::overlay::OverlayObject> pOverlayInner(new sdr::overlay::OverlaySelection(
++        sdr::overlay::OverlayType::Solid,
++        aHandleColor,
++        std::move(aRangesInner),
++        false, false));
++
++    xOverlayManager->add(*pOverlayOuter);
++    xOverlayManager->add(*pOverlayInner);
++    mpOOAutoFill.reset(new sdr::overlay::OverlayObjectList);
++    mpOOAutoFill->append(std::move(pOverlayOuter));
++    mpOOAutoFill->append(std::move(pOverlayInner));
++}
++
++std::unique_ptr<sdr::overlay::OverlayObjectList> ScGridWindow::DrawFillMarker(SCCOL nX, SCROW nY, std::optional<tools::Rectangle>& rRect, bool bIsTableArea)
++{
++    const double fScaleFactor(2 + 2 * GetDPIScaleFactor());
++    tools::Rectangle aFillRect = ComputeFillMarkerRect(nX, nY);
+ 
+     // expand rect to increase hit area
+     rRect = aFillRect;
+@@ -7232,13 +7518,14 @@ void ScGridWindow::UpdateAutoFillOverlay()
+     if (aOldMode != aDrawMode)
+         SetMapMode(aDrawMode);
+ 
+-    DeleteAutoFillOverlay();
+-
+     //  get the AutoFill handle rectangle in pixels
+ 
+     if ( !(bAutoMarkVisible && aAutoMarkPos.Tab() == mrViewData.GetTabNumber() &&
+          !mrViewData.HasEditView(eWhich) && mrViewData.IsActive()) )
++    {
++        DeleteAutoFillOverlay();
+         return;
++    }
+ 
+     SCCOL nX = aAutoMarkPos.Col();
+     SCROW nY = aAutoMarkPos.Row();
+@@ -7246,10 +7533,34 @@ void ScGridWindow::UpdateAutoFillOverlay()
+     if (!maVisibleRange.isInside(nX, nY) && !comphelper::LibreOfficeKit::isActive())
+     {
+         // Autofill mark is not visible.  Bail out.
++        DeleteAutoFillOverlay();
++        return;
++    }
++
++    if (!IsSmoothCursorEnabled())
++    {
++        DeleteAutoFillOverlay();
++        mpOOAutoFill = DrawFillMarker(nX, nY, mpAutoFillRect, false);
+         return;
+     }
+ 
+-    mpOOAutoFill = DrawFillMarker(nX, nY, mpAutoFillRect, false);
++    CheckSmoothAnimContext();
++    tools::Rectangle aTargetFillRect = ComputeFillMarkerRect(nX, nY);
++
++    const double fScaleFactor(2 + 2 * GetDPIScaleFactor());
++    mpAutoFillRect = aTargetFillRect;
++    mpAutoFillRect->expand(fScaleFactor);
++
++    const bool bPosMoved = (!maLastAutoFillPos.IsValid() || maLastAutoFillPos != aAutoMarkPos);
++    maLastAutoFillPos = aAutoMarkPos;
++
++    if ((bPosMoved && maAutoFillAnim.mbHasLast) || maAutoFillAnim.mbAnimating)
++        maAutoFillAnim.StartOrRetarget(aTargetFillRect, std::chrono::steady_clock::now(), GetOutputSizePixel());
++    else
++        maAutoFillAnim.SnapTo(aTargetFillRect);
++
++    ApplyAutoFillOverlayRect(maAutoFillAnim.CurrentRect());
++    StartSmoothCursorTimerIfNeeded();
+ }
+ 
+ void ScGridWindow::DeleteDragRectOverlay()
+diff --git a/sc/uiconfig/scalc/ui/tpviewpage.ui b/sc/uiconfig/scalc/ui/tpviewpage.ui
+index 5667238e1..985ea1516 100644
+--- a/sc/uiconfig/scalc/ui/tpviewpage.ui
++++ b/sc/uiconfig/scalc/ui/tpviewpage.ui
+@@ -591,7 +591,7 @@
+             <property name="label-xalign">0</property>
+             <property name="shadow-type">none</property>
+             <child>
+-              <!-- n-columns=2 n-rows=6 -->
++              <!-- n-columns=2 n-rows=7 -->
+               <object class="GtkGrid" id="grid4">
+                 <property name="visible">True</property>
+                 <property name="can-focus">False</property>
+@@ -791,6 +791,39 @@
+                     <property name="top-attach">5</property>
+                   </packing>
+                 </child>
++                <child>
++                  <object class="GtkImage" id="lockcbSmoothCursor">
++                    <property name="can-focus">False</property>
++                    <property name="no-show-all">True</property>
++                    <property name="halign">center</property>
++                    <property name="valign">center</property>
++                    <property name="icon-name">res/lock.png</property>
++                  </object>
++                  <packing>
++                    <property name="left-attach">0</property>
++                    <property name="top-attach">6</property>
++                  </packing>
++                </child>
++                <child>
++                  <object class="GtkCheckButton" id="cbSmoothCursor">
++                    <property name="label" translatable="yes" context="tpviewpage|smoothcursor">Smooth c_ursor</property>
++                    <property name="visible">True</property>
++                    <property name="can-focus">True</property>
++                    <property name="receives-default">False</property>
++                    <property name="use-underline">True</property>
++                    <property name="active">True</property>
++                    <property name="draw-indicator">True</property>
++                    <child internal-child="accessible">
++                      <object class="AtkObject" id="cbSmoothCursor-atkobject">
++                        <property name="AtkObject::accessible-description" translatable="yes" context="extended_tip|cbSmoothCursor">Smoothly animates the cell cursor, AutoFill handle, and selection box when moving or resizing.</property>
++                      </object>
++                    </child>
++                  </object>
++                  <packing>
++                    <property name="left-attach">1</property>
++                    <property name="top-attach">6</property>
++                  </packing>
++                </child>
+               </object>
+             </child>
+             <child type="label">
