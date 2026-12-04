@@ -99,47 +99,26 @@ jobs:
       - name: Checkout patch repository
         uses: actions/checkout@v4
 
-      - name: Free disk space and configure Defender exclusions
+      - name: Prepare D: workspace and Defender exclusions
         shell: pwsh
         run: |
-          Write-Host "=== Disk space before cleanup ==="
+          Write-Host "=== Disk space ==="
           Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}}
 
-          $pathsToRemove = @(
-            'C:\Android',
-            'C:\SeleniumWebDrivers',
-            'C:\hostedtoolcache\windows\CodeQL',
-            'C:\ghcup',
-            'C:\mingw64',
-            'C:\msys64',
-            'C:\rtools*',
-            'C:\Strawberry',
-            'C:\ProgramData\chocolatey\lib',
-            'C:\ProgramData\Package Cache'
-          )
-          foreach ($p in $pathsToRemove) {
-            Get-Item $p -ErrorAction SilentlyContinue | ForEach-Object {
-              Write-Host "Removing $($_.FullName)..."
-              Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-
-          New-Item -ItemType Directory -Force -Path C:\lo, C:\lo-bin, C:\lo-tarballs, C:\ccache, C:\lo-out | Out-Null
+          New-Item -ItemType Directory -Force -Path D:\lo, C:\lo-bin, D:\lo-tarballs, D:\ccache, D:\lo-out | Out-Null
           try {
-            Add-MpPreference -ExclusionPath 'C:\lo', 'C:\lo-bin', 'C:\lo-tarballs', 'C:\ccache'
+            Add-MpPreference -ExclusionPath 'D:\lo', 'C:\lo-bin', 'D:\lo-tarballs', 'D:\ccache'
           } catch {
             Write-Warning "Could not add Defender exclusions: $_"
           }
 
-          # Ensure 8.3 short names exist on C: for Windows Kits / Visual Studio paths
+          # Check 8.3 short names on C: for Windows Kits / Visual Studio paths
           cmd /c 'dir /x "C:\Program Files (x86)"' | Select-String 'Windows Kits|Microsoft Visual Studio'
-
-          Write-Host "=== Disk space after cleanup ==="
-          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}}
 
       - name: Install Cygwin and LibreOffice build prerequisites
         uses: cygwin/cygwin-install-action@v4
         with:
+          install-dir: C:\cygwin
           packages: >-
             autoconf,automake,bison,cabextract,curl,diffutils,flex,gawk,gettext,gnupg,gperf,grep,m4,nasm,patch,perl,perl-Archive-Zip,perl-Font-TTF,pkg-config,python3,unzip,wget,zip
 
@@ -153,17 +132,18 @@ jobs:
           ccache --version
 
       - name: Restore external tarballs cache
-        uses: actions/cache@v4
+        id: restore-tarballs
+        uses: actions/cache/restore@v4
         with:
-          path: C:\lo-tarballs
+          path: D:\lo-tarballs
           key: lo-tarballs-${{ needs.check.outputs.upstream_tag }}
           restore-keys: |
             lo-tarballs-
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: C:\ccache
+          path: D:\ccache
           key: lo-ccache-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
           restore-keys: |
             lo-ccache-${{ needs.check.outputs.upstream_tag }}-
@@ -172,7 +152,7 @@ jobs:
       - name: Verify Cygwin Perl modules (Font::TTF::Font, Archive::Zip)
         shell: cmd
         run: |
-          C:\cygwin64\bin\bash.exe --login -c "perl -MFont::TTF::Font -MArchive::Zip -MDigest::MD5 -e 'print \"Perl modules OK\n\"'"
+          C:\cygwin\bin\bash.exe --login -c "set -euo pipefail; if ! perl -MFont::TTF::Font -e 1 2>/dev/null; then PERL_MM_USE_DEFAULT=1 cpan -T Font::TTF; fi; perl -MFont::TTF::Font -MArchive::Zip -MDigest::MD5 -e 'print \"Perl modules OK\n\"'"
 
       - name: Clone upstream LibreOffice source
         shell: pwsh
@@ -180,7 +160,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = '${{ needs.check.outputs.upstream_tag }}'
           Write-Host "Cloning LibreOffice tag $tag..."
-          git clone --depth 1 --branch $tag --config core.autocrlf=false https://github.com/LibreOffice/core.git C:\lo\core
+          git clone --depth 1 --branch $tag --config core.autocrlf=false https://github.com/LibreOffice/core.git D:\lo\core
 
       - name: Apply smooth cursor patch
         id: patch
@@ -189,7 +169,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $patchFile = Join-Path $env:GITHUB_WORKSPACE 'patches\smooth-cursor.patch'
-          git -C C:\lo\core apply --check --whitespace=nowarn $patchFile
+          git -C D:\lo\core apply --check --whitespace=nowarn $patchFile
           if ($LASTEXITCODE -ne 0) {
             $tag = '${{ needs.check.outputs.upstream_tag }}'
             $title = "Smooth Cursor patch needs rebase for $tag"
@@ -201,13 +181,14 @@ jobs:
             gh issue create --repo '${{ github.repository }}' --title $title --body $body || $true
             throw "Patch failed to apply cleanly to $tag"
           }
-          git -C C:\lo\core apply --whitespace=nowarn $patchFile
-          git -C C:\lo\core status --short
+          git -C D:\lo\core apply --whitespace=nowarn $patchFile
+          git -C D:\lo\core status --short
 
       - name: Configure and build LibreOffice Windows MSI
+        timeout-minutes: 330
         shell: cmd
         env:
-          CCACHE_DIR: C:\ccache
+          CCACHE_DIR: D:\ccache
           CCACHE_MAXSIZE: 4G
         run: |
           (
@@ -227,10 +208,24 @@ jobs:
             echo --disable-online-update
             echo --without-doxygen
             echo --disable-symbols
-            echo --with-external-tar=/cygdrive/c/lo-tarballs
-          ) > C:\lo\core\autogen.input
+            echo --with-external-tar=/cygdrive/d/lo-tarballs
+          ) > D:\lo\core\autogen.input
 
-          C:\cygwin64\bin\bash.exe --login -c "set -euo pipefail; export PATH='/cygdrive/c/lo-bin:/cygdrive/c/ProgramData/chocolatey/bin:'\"\$PATH\"; export MAKE='/cygdrive/c/lo-bin/make.exe'; cd /cygdrive/c/lo/core; ./autogen.sh; /cygdrive/c/lo-bin/make.exe build"
+          C:\cygwin\bin\bash.exe --login -c "set -euo pipefail; export PATH='/cygdrive/c/lo-bin:/cygdrive/c/ProgramData/chocolatey/bin:'\"\$PATH\"; export MAKE='/cygdrive/c/lo-bin/make.exe'; cd /cygdrive/d/lo/core; ./autogen.sh; /cygdrive/c/lo-bin/make.exe build"
+
+      - name: Save external tarballs cache
+        if: always() && steps.restore-tarballs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: D:\lo-tarballs
+          key: lo-tarballs-${{ needs.check.outputs.upstream_tag }}
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: D:\ccache
+          key: lo-ccache-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
 
       - name: Collect MSI artifact and generate SHA-256
         shell: pwsh
@@ -238,22 +233,22 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ver = '${{ needs.check.outputs.upstream_ver }}'
           $patchVer = '${{ needs.check.outputs.patch_ver }}'
-          $msi = Get-ChildItem -Path C:\lo\core\workdir\installation -Filter *.msi -Recurse |
+          $msi = Get-ChildItem -Path D:\lo\core\workdir\installation -Filter *.msi -Recurse |
             Sort-Object Length -Descending |
             Select-Object -First 1
 
           if (-not $msi) {
-            throw "No .msi installer found under C:\lo\core\workdir\installation"
+            throw "No .msi installer found under D:\lo\core\workdir\installation"
           }
 
           $outName = "LibreOffice-$ver-SmoothCursor.$patchVer-Win_x86-64.msi"
-          $outPath = Join-Path C:\lo-out $outName
+          $outPath = Join-Path D:\lo-out $outName
           Copy-Item -Path $msi.FullName -Destination $outPath -Force
 
-          Push-Location C:\lo-out
+          Push-Location D:\lo-out
           $hash = (Get-FileHash -Path $outName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $outName" | Set-Content -Path SHA256SUMS.txt -Encoding ascii
-          Get-ChildItem C:\lo-out
+          Get-ChildItem D:\lo-out
           Pop-Location
 
       - name: Publish GitHub Release
@@ -266,8 +261,8 @@ jobs:
           $ver = '${{ needs.check.outputs.upstream_ver }}'
           $patchVer = '${{ needs.check.outputs.patch_ver }}'
           $upstreamTag = '${{ needs.check.outputs.upstream_tag }}'
-          $msiPath = (Get-ChildItem -Path C:\lo-out -Filter *.msi | Select-Object -First 1).FullName
-          $sumPath = 'C:\lo-out\SHA256SUMS.txt'
+          $msiPath = (Get-ChildItem -Path D:\lo-out -Filter *.msi | Select-Object -First 1).FullName
+          $sumPath = 'D:\lo-out\SHA256SUMS.txt'
 
           $notes = @"
           **100% upstream LibreOffice (\`$upstreamTag\`)** with the small (~625 net LOC) vibecoded **Smooth Cursor** patch for Calc by **Gemini Neon**.
