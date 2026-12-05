@@ -120,7 +120,7 @@ jobs:
         with:
           install-dir: C:\cygwin
           packages: >-
-            autoconf,automake,bison,cabextract,curl,diffutils,flex,gawk,gettext,gnupg,gperf,grep,m4,nasm,patch,perl,perl-Archive-Zip,perl-Font-TTF,pkg-config,python3,unzip,wget,zip
+            autoconf,automake,bison,cabextract,curl,diffutils,flex,gawk,gettext,gnupg,gperf,grep,m4,nasm,patch,perl,perl-Archive-Zip,perl-Font-TTF,perl-IO-String,pkg-config,python3,unzip,wget,zip
 
       - name: Install Win32 GNU make, pkgconf, jom, and ccache
         shell: pwsh
@@ -159,7 +159,7 @@ jobs:
       - name: Verify Cygwin Perl modules (Font::TTF::Font, Archive::Zip)
         shell: cmd
         run: |
-          C:\cygwin\bin\bash.exe --login -c "set -euo pipefail; if ! perl -MFont::TTF::Font -e 1 2>/dev/null; then PERL_MM_USE_DEFAULT=1 cpan -T Font::TTF; fi; perl -MFont::TTF::Font -MArchive::Zip -MDigest::MD5 -e 'print \"Perl modules OK\n\"'"
+          C:\cygwin\bin\bash.exe --login -c "set -euo pipefail; if ! perl -MIO::String -e 1 2>/dev/null; then PERL_MM_USE_DEFAULT=1 cpan -T IO::String; fi; if ! perl -MFont::TTF::Font -e 1 2>/dev/null; then PERL_MM_USE_DEFAULT=1 cpan -T Font::TTF; fi; perl -MIO::String -MFont::TTF::Font -MFont::TTF::Table -MArchive::Zip -MDigest::MD5 -e 'print \"Perl modules OK\n\"'"
 
       - name: Clone upstream LibreOffice source
         shell: pwsh
