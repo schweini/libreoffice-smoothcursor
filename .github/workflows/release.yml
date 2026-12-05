@@ -122,11 +122,17 @@ jobs:
           packages: >-
             autoconf,automake,bison,cabextract,curl,diffutils,flex,gawk,gettext,gnupg,gperf,grep,m4,nasm,patch,perl,perl-Archive-Zip,perl-Font-TTF,pkg-config,python3,unzip,wget,zip
 
-      - name: Install Win32 GNU make and ccache
+      - name: Install Win32 GNU make, pkgconf, jom, and ccache
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           curl.exe -fsSL https://dev-www.libreoffice.org/bin/cygwin/make-4.2.1-msvc.exe -o C:\lo-bin\make.exe
+          curl.exe -fsSL https://dev-www.libreoffice.org/extern/pkgconf-2.4.3.exe -o C:\lo-bin\pkgconf-2.4.3.exe
+          curl.exe -fsSL https://download.qt.io/official_releases/jom/jom_1_1_4.zip -o C:\lo-bin\jom.zip
+          Expand-Archive -LiteralPath C:\lo-bin\jom.zip -DestinationPath C:\lo-bin\jom_tmp -Force
+          Copy-Item C:\lo-bin\jom_tmp\jom.exe C:\lo-bin\jom.exe -Force
+          Remove-Item -Recurse -Force C:\lo-bin\jom.zip, C:\lo-bin\jom_tmp
+
           choco install ccache --no-progress -y
           $env:Path = "C:\ProgramData\chocolatey\bin;$env:Path"
           ccache --version
@@ -136,9 +142,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: D:\lo-tarballs
-          key: lo-tarballs-${{ needs.check.outputs.upstream_tag }}
+          key: lo-tarballs-v2-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
           restore-keys: |
-            lo-tarballs-
+            lo-tarballs-v2-${{ needs.check.outputs.upstream_tag }}-
+            lo-tarballs-v2-
 
       - name: Restore ccache
         uses: actions/cache/restore@v4
@@ -219,15 +226,25 @@ jobs:
             throw "LibreOffice build failed with exit code $LASTEXITCODE"
           }
 
+      - name: Check populated caches before saving
+        id: check-caches
+        if: always()
+        shell: pwsh
+        run: |
+          $hasTarballs = if ((Get-ChildItem D:\lo-tarballs -File -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0) { 'true' } else { 'false' }
+          $hasCcache = if ((Get-ChildItem D:\ccache -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0) { 'true' } else { 'false' }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "has_tarballs=$hasTarballs"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "has_ccache=$hasCcache"
+
       - name: Save external tarballs cache
-        if: always() && steps.restore-tarballs.outputs.cache-hit != 'true'
+        if: always() && steps.check-caches.outputs.has_tarballs == 'true'
         uses: actions/cache/save@v4
         with:
           path: D:\lo-tarballs
-          key: lo-tarballs-${{ needs.check.outputs.upstream_tag }}
+          key: lo-tarballs-v2-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
 
       - name: Save ccache
-        if: always()
+        if: always() && steps.check-caches.outputs.has_ccache == 'true'
         uses: actions/cache/save@v4
         with:
           path: D:\ccache
