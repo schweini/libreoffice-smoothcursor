@@ -2,6 +2,8 @@
 
 Pre-built **Windows (`.msi`)** and **Linux (`.AppImage`, `.deb`, `.rpm`)** builds of **100% upstream LibreOffice**, with one tiny, auditable patch that adds Excel-style smooth cell-cursor animation to LibreOffice Calc.
 
+![LibreOffice Calc Smooth Cursor Demo](assets/smooth-cursor-demo.gif)
+
 ## Why This Exists
 
 Users have long asked for Excel's smooth rectangular selection animation in LibreOffice Calc so your eyes can naturally track where the cursor jumps when clicking across a sheet or navigating with the keyboard.
