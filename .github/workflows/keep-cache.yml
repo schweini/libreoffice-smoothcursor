@@ -8,23 +8,41 @@ on:
 
 jobs:
   touch-caches:
-    name: Touch tarballs and ccache caches
+    name: Touch Windows and Linux caches
     runs-on: ubuntu-latest
     steps:
-      - name: Restore tarballs cache
+      - name: Restore Windows tarballs cache
         uses: actions/cache/restore@v4
         with:
-          path: /tmp/cache-touch-tarballs
+          path: /tmp/cache-touch-win-tarballs
           key: lo-tarballs-v2-keepalive-${{ github.run_id }}
           restore-keys: |
             lo-tarballs-v2-
           lookup-only: false
 
-      - name: Restore ccache
+      - name: Restore Windows ccache
         uses: actions/cache/restore@v4
         with:
-          path: /tmp/cache-touch-ccache
+          path: /tmp/cache-touch-win-ccache
           key: lo-ccache-keepalive-${{ github.run_id }}
           restore-keys: |
             lo-ccache-
+          lookup-only: false
+
+      - name: Restore Linux tarballs cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/cache-touch-linux-tarballs
+          key: lo-tarballs-linux-keepalive-${{ github.run_id }}
+          restore-keys: |
+            lo-tarballs-linux-
+          lookup-only: false
+
+      - name: Restore Linux ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/cache-touch-linux-ccache
+          key: lo-ccache-linux-keepalive-${{ github.run_id }}
+          restore-keys: |
+            lo-ccache-linux-
           lookup-only: false

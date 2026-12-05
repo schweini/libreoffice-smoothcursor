@@ -25,6 +25,9 @@ permissions:
   contents: write
   issues: write
 
+env:
+  BUILD_LANGS: en-US es de fr pt-BR pt it nl pl ru ja zh-CN
+
 jobs:
   check:
     name: Check latest upstream LibreOffice tag
@@ -122,7 +125,7 @@ jobs:
           packages: >-
             autoconf,automake,bison,cabextract,curl,diffutils,flex,gawk,gettext,gnupg,gperf,grep,m4,nasm,patch,perl,perl-Archive-Zip,perl-Font-TTF,perl-IO-String,pkg-config,python3,unzip,wget,zip
 
-      - name: Install Win32 GNU make, pkgconf, jom, and ccache
+      - name: Install Win32 GNU make, pkgconf, jom, ccache, and WiLangId.vbs
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -132,6 +135,13 @@ jobs:
           Expand-Archive -LiteralPath C:\lo-bin\jom.zip -DestinationPath C:\lo-bin\jom_tmp -Force
           Copy-Item C:\lo-bin\jom_tmp\jom.exe C:\lo-bin\jom.exe -Force
           Remove-Item -Recurse -Force C:\lo-bin\jom.zip, C:\lo-bin\jom_tmp
+
+          $wilangUrl = 'https://raw.githubusercontent.com/microsoft/Windows-classic-samples/main/Samples/Win7Samples/sysmgmt/msi/scripts/WiLangId.vbs'
+          foreach ($arch in @('x64', 'x86')) {
+            $dir = "C:\Program Files (x86)\Windows Kits\8.1\bin\$arch"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            curl.exe -fsSL $wilangUrl -o (Join-Path $dir 'WiLangId.vbs')
+          }
 
           choco install ccache --no-progress -y
           $env:Path = "C:\ProgramData\chocolatey\bin;$env:Path"
@@ -161,13 +171,15 @@ jobs:
         run: |
           C:\cygwin\bin\bash.exe --login -c "set -euo pipefail; if ! perl -MIO::String -e 1 2>/dev/null; then PERL_MM_USE_DEFAULT=1 cpan -T IO::String; fi; if ! perl -MFont::TTF::Font -e 1 2>/dev/null; then PERL_MM_USE_DEFAULT=1 cpan -T Font::TTF; fi; perl -MIO::String -MFont::TTF::Font -MFont::TTF::Table -MArchive::Zip -MDigest::MD5 -e 'print \"Perl modules OK\n\"'"
 
-      - name: Clone upstream LibreOffice source
+      - name: Clone upstream LibreOffice source and translations
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = '${{ needs.check.outputs.upstream_tag }}'
           Write-Host "Cloning LibreOffice tag $tag..."
           git clone --depth 1 --branch $tag --config core.autocrlf=false https://github.com/LibreOffice/core.git D:\lo\core
+          Write-Host "Cloning LibreOffice translations tag $tag..."
+          git clone --depth 1 --branch $tag --config core.autocrlf=false https://github.com/LibreOffice/translations.git D:\lo\core\translations
 
       - name: Apply smooth cursor patch
         id: patch
@@ -207,6 +219,7 @@ jobs:
           --enable-release-build
           --with-vendor=schweini (SmoothCursor)
           --with-extra-buildid=SmoothCursor-$patchVer
+          --with-lang=${{ env.BUILD_LANGS }}
           --with-package-format=msi
           --enable-python=fully-internal
           --without-lxml
@@ -256,7 +269,7 @@ jobs:
           path: D:\ccache
           key: lo-ccache-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
 
-      - name: Collect MSI artifact and generate SHA-256
+      - name: Collect Windows MSI artifact
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -273,42 +286,317 @@ jobs:
           $outName = "LibreOffice-$ver-SmoothCursor.$patchVer-Win_x86-64.msi"
           $outPath = Join-Path D:\lo-out $outName
           Copy-Item -Path $msi.FullName -Destination $outPath -Force
-
-          Push-Location D:\lo-out
-          $hash = (Get-FileHash -Path $outName -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $outName" | Set-Content -Path SHA256SUMS.txt -Encoding ascii
           Get-ChildItem D:\lo-out
-          Pop-Location
 
-      - name: Publish GitHub Release
-        shell: pwsh
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: D:\lo-out\*.msi
+          retention-days: 1
+
+  build-linux:
+    name: Build Linux x64 (.AppImage, .deb, .rpm)
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout patch repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space and prepare directories
+        run: |
+          set -euo pipefail
+          echo "=== Disk space before cleanup ==="
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift
+          mkdir -p /tmp/lo /tmp/lo-tarballs /tmp/lo-ccache /tmp/lo-out
+          echo "=== Disk space after cleanup ==="
+          df -h /
+
+      - name: Install LibreOffice build dependencies
+        run: |
+          set -euo pipefail
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          if [ -f /etc/apt/sources.list ]; then
+            sudo sed -i 's/^# deb-src /deb-src /' /etc/apt/sources.list
+          fi
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get build-dep -y libreoffice
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            ccache fakeroot rpm libarchive-zip-perl nasm gperf bison flex \
+            zip unzip gettext meson ninja-build curl squashfs-tools desktop-file-utils
+
+      - name: Restore Linux tarballs cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/lo-tarballs
+          key: lo-tarballs-linux-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
+          restore-keys: |
+            lo-tarballs-linux-${{ needs.check.outputs.upstream_tag }}-
+            lo-tarballs-linux-
+            lo-tarballs-v2-
+
+      - name: Restore Linux ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/lo-ccache
+          key: lo-ccache-linux-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
+          restore-keys: |
+            lo-ccache-linux-${{ needs.check.outputs.upstream_tag }}-
+            lo-ccache-linux-
+
+      - name: Clone upstream LibreOffice source and translations
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.check.outputs.upstream_tag }}"
+          git clone --depth 1 --branch "$TAG" --config core.autocrlf=false https://github.com/LibreOffice/core.git /tmp/lo/core
+          git clone --depth 1 --branch "$TAG" --config core.autocrlf=false https://github.com/LibreOffice/translations.git /tmp/lo/core/translations
+
+      - name: Apply smooth cursor patch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $releaseTag = '${{ needs.check.outputs.release_tag }}'
-          $ver = '${{ needs.check.outputs.upstream_ver }}'
-          $patchVer = '${{ needs.check.outputs.patch_ver }}'
-          $upstreamTag = '${{ needs.check.outputs.upstream_tag }}'
-          $msiPath = (Get-ChildItem -Path D:\lo-out -Filter *.msi | Select-Object -First 1).FullName
-          $sumPath = 'D:\lo-out\SHA256SUMS.txt'
+          set -euo pipefail
+          PATCH_FILE="$GITHUB_WORKSPACE/patches/smooth-cursor.patch"
+          if ! git -C /tmp/lo/core apply --check --whitespace=nowarn "$PATCH_FILE"; then
+            TAG="${{ needs.check.outputs.upstream_tag }}"
+            gh issue create \
+              --repo "${{ github.repository }}" \
+              --title "Smooth Cursor patch needs rebase for $TAG" \
+              --body "Linux build for \`$TAG\` failed because \`patches/smooth-cursor.patch\` no longer applies cleanly. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+            exit 1
+          fi
+          git -C /tmp/lo/core apply --whitespace=nowarn "$PATCH_FILE"
+          git -C /tmp/lo/core status --short
 
-          $notes = @"
-          **100% upstream LibreOffice (\`$upstreamTag\`)** with the small (~625 net LOC) vibecoded **Smooth Cursor** patch for Calc by **Gemini Neon**.
+      - name: Configure and build LibreOffice Linux packages
+        timeout-minutes: 330
+        env:
+          CCACHE_DIR: /tmp/lo-ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+        run: |
+          set -euo pipefail
+          PATCH_VER="${{ needs.check.outputs.patch_ver }}"
+          cat > /tmp/lo/core/autogen.input <<EOF
+          --enable-release-build
+          --with-vendor=schweini (SmoothCursor)
+          --with-extra-buildid=SmoothCursor-${PATCH_VER}
+          --with-lang=${{ env.BUILD_LANGS }}
+          --enable-epm
+          --with-epm=internal
+          --with-package-format=deb rpm
+          --enable-gtk3
+          --disable-kf5
+          --disable-kf6
+          --disable-qt5
+          --disable-qt6
+          --enable-python=internal
+          --without-java
+          --without-junit
+          --without-help
+          --without-myspell-dicts
+          --disable-odk
+          --without-dotnet
+          --disable-online-update
+          --without-doxygen
+          --disable-symbols
+          --with-external-tar=/tmp/lo-tarballs
+          EOF
+
+          cd /tmp/lo/core
+          ./autogen.sh
+          make build
+          ccache -s || true
+
+      - name: Check populated Linux caches before saving
+        id: check-caches
+        if: always()
+        run: |
+          has_tarballs=$([ -n "$(find /tmp/lo-tarballs -maxdepth 1 -type f 2>/dev/null | head -n 1)" ] && echo true || echo false)
+          has_ccache=$([ -n "$(find /tmp/lo-ccache -type f 2>/dev/null | head -n 1)" ] && echo true || echo false)
+          echo "has_tarballs=$has_tarballs" >> "$GITHUB_OUTPUT"
+          echo "has_ccache=$has_ccache" >> "$GITHUB_OUTPUT"
+
+      - name: Save Linux tarballs cache
+        if: always() && steps.check-caches.outputs.has_tarballs == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/lo-tarballs
+          key: lo-tarballs-linux-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
+
+      - name: Save Linux ccache
+        if: always() && steps.check-caches.outputs.has_ccache == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/lo-ccache
+          key: lo-ccache-linux-${{ needs.check.outputs.upstream_tag }}-${{ github.run_id }}
+
+      - name: Package .deb, .rpm, and .AppImage
+        run: |
+          set -euo pipefail
+          VER="${{ needs.check.outputs.upstream_ver }}"
+          PATCH_VER="${{ needs.check.outputs.patch_ver }}"
+          BASE="LibreOffice-${VER}-SmoothCursor.${PATCH_VER}-Linux_x86-64"
+          INST_BASE="/tmp/lo/core/workdir/installation"
+
+          # Main .deb archive
+          DEB_DL=$(find "$INST_BASE/LibreOffice/deb/install" -path "*_download/*.tar.gz" -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$DEB_DL" ]; then
+            cp "$DEB_DL" "/tmp/lo-out/${BASE}_deb.tar.gz"
+          else
+            DEB_DIR=$(find "$INST_BASE/LibreOffice/deb/install" -maxdepth 2 -type d -name "DEBS" | head -n 1)
+            [ -n "$DEB_DIR" ]
+            mkdir -p "/tmp/stage-deb/${BASE}_deb/DEBS"
+            cp -a "$DEB_DIR"/*.deb "/tmp/stage-deb/${BASE}_deb/DEBS/"
+            tar -C /tmp/stage-deb -czf "/tmp/lo-out/${BASE}_deb.tar.gz" "${BASE}_deb"
+          fi
+
+          # Language pack .debs (per-language folder inside archive)
+          mkdir -p "/tmp/stage-deb-lang/${BASE}_deb_langpacks"
+          for d in "$INST_BASE/LibreOffice_languagepack/deb/install"/*_langpack_*/DEBS; do
+            [ -d "$d" ] || continue
+            lang_dir="$(basename "$(dirname "$d")")"
+            lang="${lang_dir##*_langpack_}"
+            mkdir -p "/tmp/stage-deb-lang/${BASE}_deb_langpacks/$lang"
+            cp -a "$d"/*.deb "/tmp/stage-deb-lang/${BASE}_deb_langpacks/$lang/"
+          done
+          tar -C /tmp/stage-deb-lang -czf "/tmp/lo-out/${BASE}_deb_langpacks.tar.gz" "${BASE}_deb_langpacks"
+
+          # Main .rpm archive
+          RPM_DL=$(find "$INST_BASE/LibreOffice/rpm/install" -path "*_download/*.tar.gz" -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$RPM_DL" ]; then
+            cp "$RPM_DL" "/tmp/lo-out/${BASE}_rpm.tar.gz"
+          else
+            RPM_DIR=$(find "$INST_BASE/LibreOffice/rpm/install" -maxdepth 2 -type d -name "RPMS" | head -n 1)
+            [ -n "$RPM_DIR" ]
+            mkdir -p "/tmp/stage-rpm/${BASE}_rpm/RPMS"
+            cp -a "$RPM_DIR"/*.rpm "/tmp/stage-rpm/${BASE}_rpm/RPMS/"
+            tar -C /tmp/stage-rpm -czf "/tmp/lo-out/${BASE}_rpm.tar.gz" "${BASE}_rpm"
+          fi
+
+          # Language pack .rpms (per-language folder inside archive)
+          mkdir -p "/tmp/stage-rpm-lang/${BASE}_rpm_langpacks"
+          for d in "$INST_BASE/LibreOffice_languagepack/rpm/install"/*_langpack_*/RPMS; do
+            [ -d "$d" ] || continue
+            lang_dir="$(basename "$(dirname "$d")")"
+            lang="${lang_dir##*_langpack_}"
+            mkdir -p "/tmp/stage-rpm-lang/${BASE}_rpm_langpacks/$lang"
+            cp -a "$d"/*.rpm "/tmp/stage-rpm-lang/${BASE}_rpm_langpacks/$lang/"
+          done
+          tar -C /tmp/stage-rpm-lang -czf "/tmp/lo-out/${BASE}_rpm_langpacks.tar.gz" "${BASE}_rpm_langpacks"
+
+          # Universal multilingual AppImage (built from instdir, includes all BUILD_LANGS)
+          rm -rf /tmp/AppDir
+          mkdir -p /tmp/AppDir/opt/libreoffice
+          cp -a /tmp/lo/core/instdir/* /tmp/AppDir/opt/libreoffice/
+
+          cat > /tmp/AppDir/AppRun <<'EOF'
+          #!/usr/bin/env bash
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          export SAL_USE_VCLPLUGIN="${SAL_USE_VCLPLUGIN:-gtk3}"
+          exec "$HERE/opt/libreoffice/program/soffice" "$@"
+          EOF
+          chmod +x /tmp/AppDir/AppRun
+
+          cat > /tmp/AppDir/libreoffice-smoothcursor.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=LibreOffice Smooth Cursor
+          GenericName=Office Suite
+          Comment=LibreOffice with Excel-style smooth cursor in Calc
+          Exec=soffice %U
+          Icon=libreoffice-smoothcursor
+          Terminal=false
+          Categories=Office;Spreadsheet;WordProcessor;Presentation;
+          EOF
+
+          ICON_SRC="/tmp/lo/core/sysui/desktop/icons/hicolor/256x256/apps/startcenter.png"
+          if [ ! -f "$ICON_SRC" ]; then
+            ICON_SRC=$(find /tmp/lo/core/sysui/desktop/icons -path "*256x256*.png" | head -n 1)
+          fi
+          cp "$ICON_SRC" /tmp/AppDir/libreoffice-smoothcursor.png
+          cp "$ICON_SRC" /tmp/AppDir/.DirIcon
+
+          curl -fsSL -L -o /tmp/appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool.AppImage
+          ARCH=x86_64 /tmp/appimagetool.AppImage --appimage-extract-and-run \
+            /tmp/AppDir "/tmp/lo-out/${BASE}.AppImage"
+          chmod +x "/tmp/lo-out/${BASE}.AppImage"
+          ls -lh /tmp/lo-out
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: /tmp/lo-out/*
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [check, build-windows, build-linux]
+    if: always() && needs.check.outputs.should_build == 'true' && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          UPSTREAM_VER: ${{ needs.check.outputs.upstream_ver }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          PATCH_VER: ${{ needs.check.outputs.patch_ver }}
+          BUILD_LANGS: ${{ env.BUILD_LANGS }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<EOF
+          **100% upstream LibreOffice (\`${UPSTREAM_TAG}\`)** with the small (~625 net LOC) vibecoded **Smooth Cursor** patch for Calc by **Gemini Neon**.
 
           ### What's Included
-          - Excel-style smooth animation for the Calc active cell border, AutoFill handle, and \`\`Shift+Arrow\`\` selection box
+          - Excel-style smooth animation for the Calc active cell border, AutoFill handle, and \`Shift+Arrow\` selection box
           - **Smooth cursor** checkbox in **Tools → Options → LibreOffice Calc → View → Window** (enabled by default)
-          - Vendor / Build ID marked with \`\`SmoothCursor-$patchVer\`\` in **Help → About LibreOffice**
+          - Vendor / Build ID marked with \`SmoothCursor-${PATCH_VER}\` in **Help → About LibreOffice**
+          - **Languages included:** \`${BUILD_LANGS}\`
+
+          ### Downloads
+          - **Windows x64:** \`.msi\` installer (multilingual — includes all 12 languages)
+          - **Linux x64:** \`.AppImage\` (universal, all 12 languages built-in), plus \`.deb\` and \`.rpm\` packages (+ separate language pack archives)
 
           > **Note:** Community builds are unsigned, so Windows SmartScreen may ask you to confirm **More info → Run anyway**. You can audit the full source diff in [patches/smooth-cursor.patch](${{ github.server_url }}/${{ github.repository }}/blob/main/patches/smooth-cursor.patch).
-          "@
+          EOF
+          )
 
-          if (gh release view $releaseTag --repo '${{ github.repository }}' 2>$null) {
-            gh release upload $releaseTag $msiPath $sumPath --repo '${{ github.repository }}' --clobber
-          } else {
-            gh release create $releaseTag $msiPath $sumPath `
-              --repo '${{ github.repository }}' `
-              --title "LibreOffice $ver + Smooth Cursor (v$patchVer)" `
-              --notes $notes
-          }
+          if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "${{ github.repository }}" --clobber
+            gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --notes "$NOTES"
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "LibreOffice ${UPSTREAM_VER} + Smooth Cursor (v${PATCH_VER})" \
+              --notes "$NOTES"
+          fi
