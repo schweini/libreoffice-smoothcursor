@@ -196,7 +196,8 @@ jobs:
         shell: pwsh
         env:
           CCACHE_DIR: D:\ccache
-          CCACHE_MAXSIZE: 4G
+          CCACHE_MAXSIZE: 5G
+          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
         run: |
           $ErrorActionPreference = 'Stop'
           $patchVer = '${{ needs.check.outputs.patch_ver }}'
@@ -214,6 +215,7 @@ jobs:
           --without-help
           --without-myspell-dicts
           --disable-odk
+          --without-dotnet
           --disable-online-update
           --without-doxygen
           --disable-symbols
@@ -222,8 +224,12 @@ jobs:
           Set-Content -Path D:\lo\core\autogen.input -Value $autogenInput -Encoding ascii
 
           & C:\cygwin\bin\bash.exe --login -c 'set -euo pipefail; export PATH="/cygdrive/c/lo-bin:/cygdrive/c/ProgramData/chocolatey/bin:$PATH"; export MAKE="/cygdrive/c/lo-bin/make.exe"; cd /cygdrive/d/lo/core; ./autogen.sh; /cygdrive/c/lo-bin/make.exe build'
-          if ($LASTEXITCODE -ne 0) {
-            throw "LibreOffice build failed with exit code $LASTEXITCODE"
+          $buildExit = $LASTEXITCODE
+          if (Test-Path C:\ProgramData\chocolatey\bin\ccache.exe) {
+            & C:\ProgramData\chocolatey\bin\ccache.exe -s
+          }
+          if ($buildExit -ne 0) {
+            throw "LibreOffice build failed with exit code $buildExit"
           }
 
       - name: Check populated caches before saving

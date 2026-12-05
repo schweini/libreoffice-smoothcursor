@@ -1,0 +1,30 @@
+name: Keep Build Caches Alive
+
+on:
+  schedule:
+    # Touch caches every 5 days so GitHub does not evict them after 7 days of inactivity
+    - cron: '0 3 */5 * *'
+  workflow_dispatch:
+
+jobs:
+  touch-caches:
+    name: Touch tarballs and ccache caches
+    runs-on: ubuntu-latest
+    steps:
+      - name: Restore tarballs cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/cache-touch-tarballs
+          key: lo-tarballs-v2-keepalive-${{ github.run_id }}
+          restore-keys: |
+            lo-tarballs-v2-
+          lookup-only: false
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/cache-touch-ccache
+          key: lo-ccache-keepalive-${{ github.run_id }}
+          restore-keys: |
+            lo-ccache-
+          lookup-only: false

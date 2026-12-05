@@ -70,6 +70,7 @@ $autogenInput = @"
 --without-help
 --without-myspell-dicts
 --disable-odk
+--without-dotnet
 --disable-online-update
 --without-doxygen
 --disable-symbols
