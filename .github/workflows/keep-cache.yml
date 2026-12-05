@@ -6,43 +6,127 @@ on:
     - cron: '0 3 */5 * *'
   workflow_dispatch:
 
+permissions:
+  actions: write
+
 jobs:
-  touch-caches:
-    name: Touch Windows and Linux caches
-    runs-on: ubuntu-latest
+  touch-windows:
+    name: Touch Windows caches
+    runs-on: windows-2022
     steps:
-      - name: Restore Windows tarballs cache
+      - name: Prepare directories
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path D:\lo-tarballs, D:\ccache | Out-Null
+
+      - name: Touch Windows tarballs cache
+        id: win-tarballs
         uses: actions/cache/restore@v4
         with:
-          path: /tmp/cache-touch-win-tarballs
+          path: D:\lo-tarballs
           key: lo-tarballs-v2-keepalive-${{ github.run_id }}
           restore-keys: |
             lo-tarballs-v2-
           lookup-only: false
 
-      - name: Restore Windows ccache
+      - name: Touch Windows ccache
+        id: win-ccache
         uses: actions/cache/restore@v4
         with:
-          path: /tmp/cache-touch-win-ccache
+          path: D:\ccache
           key: lo-ccache-keepalive-${{ github.run_id }}
           restore-keys: |
-            lo-ccache-
+            lo-ccache-libreoffice-
           lookup-only: false
 
-      - name: Restore Linux tarballs cache
+      - name: Verify matched Windows caches
+        shell: pwsh
+        run: |
+          $tbKey = '${{ steps.win-tarballs.outputs.cache-matched-key }}'
+          $ccKey = '${{ steps.win-ccache.outputs.cache-matched-key }}'
+          Write-Host "Windows tarballs matched: $tbKey"
+          Write-Host "Windows ccache matched  : $ccKey"
+          if (-not $tbKey) { throw "Failed to match any Windows tarballs cache!" }
+          if (-not $ccKey) { throw "Failed to match any Windows ccache cache!" }
+
+  touch-linux:
+    name: Touch Linux caches
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Prepare directories
+        run: mkdir -p /tmp/lo-tarballs /tmp/lo-ccache
+
+      - name: Touch Linux tarballs cache
+        id: linux-tarballs
         uses: actions/cache/restore@v4
         with:
-          path: /tmp/cache-touch-linux-tarballs
+          path: /tmp/lo-tarballs
           key: lo-tarballs-linux-keepalive-${{ github.run_id }}
           restore-keys: |
             lo-tarballs-linux-
           lookup-only: false
 
-      - name: Restore Linux ccache
+      - name: Touch Linux ccache
+        id: linux-ccache
         uses: actions/cache/restore@v4
         with:
-          path: /tmp/cache-touch-linux-ccache
+          path: /tmp/lo-ccache
           key: lo-ccache-linux-keepalive-${{ github.run_id }}
           restore-keys: |
             lo-ccache-linux-
           lookup-only: false
+
+      - name: Verify matched Linux caches
+        run: |
+          set -euo pipefail
+          TB_KEY="${{ steps.linux-tarballs.outputs.cache-matched-key }}"
+          CC_KEY="${{ steps.linux-ccache.outputs.cache-matched-key }}"
+          echo "Linux tarballs matched: $TB_KEY"
+          echo "Linux ccache matched  : $CC_KEY"
+          [ -n "$TB_KEY" ]
+          [ -n "$CC_KEY" ]
+
+  prune-old-caches:
+    name: Keep newest cache per type and prune duplicates
+    needs: [touch-windows, touch-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prune older duplicate caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          CACHES_JSON=$(gh cache list --repo "$REPO" --limit 100 --json id,key,createdAt,sizeInBytes)
+          python3 - "$REPO" "$CACHES_JSON" <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          repo = sys.argv[1]
+          caches = json.loads(sys.argv[2])
+
+          prefixes = [
+              "lo-tarballs-v2-",
+              "lo-ccache-libreoffice-",
+              "lo-tarballs-linux-",
+              "lo-ccache-linux-",
+          ]
+
+          keep_ids = set()
+          for prefix in prefixes:
+              matches = [c for c in caches if c["key"].startswith(prefix)]
+              matches.sort(key=lambda c: c["createdAt"], reverse=True)
+              if matches:
+                  keep_ids.add(matches[0]["id"])
+                  mb = matches[0]["sizeInBytes"] / (1024 * 1024)
+                  print(f"KEEP   [{prefix}] {matches[0]['key']} ({mb:.1f} MiB)")
+
+          for c in caches:
+              if c["id"] not in keep_ids:
+                  mb = c["sizeInBytes"] / (1024 * 1024)
+                  print(f"DELETE {c['key']} ({mb:.1f} MiB, id={c['id']})")
+                  subprocess.run(
+                      ["gh", "cache", "delete", str(c["id"]), "--repo", repo],
+                      check=True,
+                  )
+          PY
