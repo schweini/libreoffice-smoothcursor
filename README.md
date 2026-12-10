@@ -74,4 +74,4 @@ git apply /path/to/patches/smooth-cursor.patch
 
 ## License
 
-Licensed under the **Mozilla Public License Version 2.0** ([LICENSE](LICENSE)), matching upstream LibreOffice.
+This repository, its build scripts, and the smooth cursor patches ([`patches/smooth-cursor.patch`](patches/smooth-cursor.patch) and [`patches/smooth-cursor-test.patch`](patches/smooth-cursor-test.patch)) are licensed under the **Mozilla Public License Version 2.0 (`MPL-2.0`)** — see [LICENSE](LICENSE), matching upstream LibreOffice.

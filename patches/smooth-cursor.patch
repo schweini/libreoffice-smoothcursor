@@ -1,3 +1,9 @@
+SPDX-License-Identifier: MPL-2.0
+
+This patch is subject to the terms of the Mozilla Public License, v. 2.0.
+If a copy of the MPL was not distributed with this file, You can obtain
+one at https://mozilla.org/MPL/2.0/.
+---
 diff --git a/officecfg/registry/schema/org/openoffice/Office/Calc.xcs b/officecfg/registry/schema/org/openoffice/Office/Calc.xcs
 index 304dac11f..0c10ee3bc 100644
 --- a/officecfg/registry/schema/org/openoffice/Office/Calc.xcs
